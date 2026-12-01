@@ -1,288 +1,146 @@
-# Janus Engine
+# Janus Engine (Rust)
 
-Hi. This is the very first version of something I've been messing around with. It's called Janus — right now it's a compression tool, but the actual idea is bigger than that. I want it to become a kind of language/format that AI models can read and write more naturally, and I'm trying to build the whole pipeline (including a server) from scratch with whatever I can cobble together.
+Adaptive compressor: Brotli / LZMA backends, RLE / Delta / Janus Notation prefilters,
+`.jan` container v3. Rust rewrite of Janus 0.2, archive-compatible with it in both
+directions. Can also pack a whole folder into one file and restore it.
 
-So yeah, this is experimental. Very experimental. Don't use it for anything important yet.
+**New in 0.3: media is compressed at the pixel / sample level, not as bytes.**
+Images are coded from their pixels (own JPIX predictor codec or WebP lossless,
+whichever is smaller), PCM audio from its samples (FLAC), video and lossy formats are
+re-encoded with modern codecs (H.265, AV1, AVIF, Opus) and checked with PSNR / SSIM.
+On real content this is 20–66 % smaller than 0.2 losslessly, and 71–77 % smaller for
+video at PSNR ≈ 41.5 dB (see [`benchmarks/MEDIA.md`](benchmarks/MEDIA.md)).
 
-## What it actually does right now
+## Build
 
-Janus is a **unified hybrid compression engine**: one system, not two separate tools. It
-compresses and decompresses files into `.jan` archives. Every file is split into segments,
-and for each segment the engine runs real compression trials and keeps whichever path
-actually produces the smallest payload:
+Requires Rust (https://rustup.rs).
 
-- **Brotli level 11** — good for text-like stuff
-- **LZMA ultra** — good for structured binary data
-- **Raw storage** — fallback if compression makes the file bigger
+| OS | Command | Result |
+|----|---------|--------|
+| Windows | `build.bat` | `build\janus.exe`, `build\janus.dll`, `build\janus.lib`, `build\janus_lib.h` |
+| Linux / macOS | `./build.sh` | `build/janus`, `build/libjanus.so` (`.dylib`), `build/janus_lib.h` |
 
-Before the backend runs, an integrated preprocessing stage can rewrite the segment so the
-compressor is fed cleaner, more uniform data: RLE, Delta, or **Janus Notation**, a token
-substitution transform for structured data. Janus Notation is not a separate tool or a
-separate format you invoke — it is `prefilter_id = 3` inside the same container, applied
-automatically when a segment contains genuine structural repetition. It also ships as a
-standalone embeddable library (`libjanus_notation`) if you want the transform on its own.
-
-Every prefilter and engine decision is confirmed by an actual compression trial, not a
-heuristic guess: if a transform doesn't beat the plain path, the segment is stored
-unfiltered. That is why the combined system beats plain Brotli/LZMA on structured input
-while never losing to them on anything else.
-
-Large files are split into 128 MB segments.
-
-## Current status
-
-Implemented and verified as of 2026-08-29:
-
-- **v3 segmented container format** — 22 bytes of overhead for a single-segment archive
-  (8-byte header + 14-byte segment table entry). Older v2 archives (46-byte overhead)
-  remain fully readable; the decompressor accepts both layouts.
-- **Adaptive engine selection by real compression trial** — each segment is actually
-  compressed with both Brotli 11 and LZMA Ultra, and the smaller payload wins; raw storage
-  is the fallback. No heuristic guessing.
-- **Adaptive prefilters** — RLE, Delta, and Janus Notation, each applied only when a
-  compression trial confirms a real improvement; rejected segments are stored unfiltered.
-- **Janus Notation** — standalone embeddable library (`libjanus_notation`) with a formal
-  grammar: a fixed core vocabulary plus an adaptive vocabulary built per segment.
-  Integrated into the container as `prefilter_id = 3`. The implementation is in
-  [`lib/`](lib/).
-- **Default file extension changed from `.janus` to `.jan`** (decompressed default:
-  `.unjan`). Archives are detected by magic bytes, not file extension, so existing
-  `.janus` archives still open and decompress with no flags.
-- **Debug / benchmark flags** — `--raw-brotli` and `--raw-lzma` (single-codec baselines
-  that skip the container) and `--log <path.json>` (JSON benchmark log: sizes, ratio,
-  timing, peak memory, per-segment detail).
-
-Build state: clean rebuild with zero warnings; notation test suite 49/49 passing.
-
-### Container layout
-
-Archives are a small fixed header followed by a segment table and the segment payloads,
-stored contiguously in table order (payload offsets are implicit):
-
-```
-header (8 bytes):    magic "ANUS" (0x53554E41), version (0x03), container_mode, segment_count
-segment table:       one 14-byte entry per segment:
-                     algo_id, prefilter_id, compressed_size (u32),
-                     original_size (u32), segment_crc32 (u32)
-segment payloads:    back to back, in segment order
-```
-
-Fixed overhead is 22 bytes for a single-segment archive and 14 bytes per additional
-segment. Older version-2 archives (46-byte single-segment overhead) remain readable —
-the decompressor accepts both layouts.
-
-## Libraries you need to install
-
-No separate codec libraries. Brotli 1.2.0 and the required LZMA SDK sources are included in this repo; build prerequisites are listed below.
-
-## Building
-
-The build uses CMake 3.16+, a C++17 compiler, and Python 3 for integration tests. Brotli 1.2.0 and the LZMA SDK are bundled; no separate codec installation is needed.
-
-GitHub Actions builds and tests natively on Windows, Linux, and macOS, then uploads the installed executable, shared library, C header, and licenses. A separate Linux job runs AddressSanitizer and UndefinedBehaviorSanitizer. See `.github/workflows/build.yml`.
-
-Sanitizer CI enables leak detection for the native C/C++ tests. The Python/ctypes integration run preloads ASan and disables leak detection for the uninstrumented Python interpreter; address and undefined-behavior checks remain enabled.
-
-### Native builds (Windows / Linux / macOS)
-
-```bash
-cmake -S . -B build/native -DCMAKE_BUILD_TYPE=Release
-cmake --build build/native --config Release --parallel 4
-ctest --test-dir build/native -C Release --output-on-failure
-cmake --install build/native --config Release --prefix dist
-```
-
-Windows can use Visual Studio or MinGW (`-G "MinGW Makefiles"` on the configure command). Executables go in `build/native/bin`, libraries in `build/native/lib`; multi-configuration generators add a `Release` subdirectory. Installation places them in `dist/bin` and `dist/lib` with `dist/include/janus_lib.h`.
-
-`python build_libs.py` runs the same configure/build/test sequence. The Makefile is also a CMake wrapper: `make`, `make test`, or `mingw32-make test`. Clean with `cmake --build build/native --target clean`.
-
-### Shared-library API
-
-The C API exports `janus_compress_file`, `janus_decompress_file`, `janus_last_error`, and `janus_version_string`. Include `janus_lib.h` and link the installed import/shared library. The file operations return **1 on success, 0 on failure**; read `janus_last_error()` on the same thread after a failure. `janus_compress_file` takes a thread count, and an optional log path can be null. Decode/codec failures leave an existing destination unchanged; an optional log-write failure is reported after the output has been committed.
-
-### Zig cross-builds from Windows
-
-The supplied toolchains build x86-64 Linux and macOS artifacts using the Python `ziglang` package (verified with Zig 0.14.1):
-
-```bash
-python -m pip install ziglang==0.14.1
-python build_libs.py --build-dir build/linux --generator "MinGW Makefiles" --toolchain cmake/zig-linux.cmake --no-test
-python build_libs.py --build-dir build/macos --generator "MinGW Makefiles" --toolchain cmake/zig-macos.cmake --no-test
-```
-
-These batch-file toolchains are for a Windows host with `mingw32-make` available. Cross-builds verify compilation/linking, not runtime behavior. Run the native test suite on the target OS before treating these artifacts as runtime-verified.
-
-Zig 0.14.1 does not support Darwin export-list linker flags, so the macOS cross-built library also exposes some bundled C++ runtime helpers. Native macOS builds restrict exports to the four C API functions.
-
-## Platform support
-
-| OS      | Local verification on the Windows development host | Native CI |
-|---------|----------------------------------------------------|-----------|
-| Windows | MinGW executable/shared library; all CTest targets pass | Build, test, install (MSVC) |
-| Linux   | x86-64 executable/shared-library cross-build and format/export checks | Build, test, install; sanitizers |
-| macOS   | x86-64 executable/shared-library cross-build and format/export checks | Build, test, install |
-
-Linux/macOS runtime results and MSVC results require their native CI runs; cross-compilation alone does not establish them.
+Both scripts run `cargo build --release`, create `build/` and copy the fresh binaries there.
 
 ## Usage
 
-```bash
-janus -c input.txt output.jan
-janus -c input.txt
-janus -d archive.jan output.txt
-janus -d archive.jan
+```
+janus -c <file_or_folder> [output] [--log log.json] [--threads N] [--trial] [--quiet]
+janus -d <archive> [output]        [--log log.json] [--threads N] [--quiet]
+
+janus pack   <folder> [-o out.jan] [--threads N] [--trial] [--log log.json]
+janus unpack <archive> [-o folder]
+janus list   <archive> [--json]
+janus inspect <archive> [--json]
+
+janus pack <folder> --media lossless|balanced|small     (media-aware folder archive)
+
+janus media probe <file> [--json]
+janus media image <in> -o <out> [--target webp-lossless|webp|jpeg|avif|jxl|png] [--quality 0-100] [--compare]
+janus media audio <in> -o <out> [--codec flac|opus|aac|mp3] [--kbps N]
+janus media video <in> -o <out> [--codec h264|h265|av1|vp9] [--crf N] [--speed fast|medium|slow]
+                                 [--max-height N] [--reencode-audio] [--measure]
+janus media batch <in-folder> <out-folder> [--profile lossless|balanced|small] [--report r.json] [--bundle]
+
+janus --raw-brotli [-d] <in> <out>     (debug / benchmark, as in 0.2)
+janus --raw-lzma   [-d] <in> <out>
 ```
 
-Compressing without an output path creates `<input>.jan`; decompressing without one
-creates `<input>.unjan`. Archives are identified by their magic signature, not by the
-file name — older archives saved with the `.janus` extension open and decompress exactly
-the same, no flags needed.
+* Default output: `<input>.jan` for compression, `<input>.unjan` for `-d`;
+  `unpack` defaults to the archive name without `.jan`.
+* `-d` detects the archive kind: a single-file archive becomes a file,
+  a folder bundle becomes a folder.
+* Exit code 0 on success, 1 on any error. Output is written atomically: on failure
+  the old destination is untouched and no temporary files remain.
 
-### Benchmark logging (`--log`)
+## Folder bundles
 
-Any compress/decompress run can write a JSON benchmark log with sizes, ratio,
-timing, and peak memory usage (on Windows, peak memory comes from
-`GetProcessMemoryInfo`; the build links `psapi` for this):
+`janus pack photos` → `photos.jan`; `janus unpack photos.jan -o photos_restored`.
 
-```bash
-janus -c test.json janus.out --log janus.json
-```
+* Stream layout: `JDIR` manifest (kind, `/`-separated relative path, size, permissions, mtime)
+  followed by file contents in manifest order; the stream is compressed by the normal
+  segment pipeline (parallel, CRC per segment), so many small files compress together.
+* Restored: files, empty folders, permissions (Unix), modification times.
+* Skipped with a warning: symlinks and special files.
+* Safety on unpack: paths with `..`, absolute paths, drive letters and backslashes are rejected;
+  the tree is built in a hidden staging folder next to the destination and renamed into place
+  only after every byte was verified; the destination must not exist or be empty.
+* Limits: up to 65535 segments × 16 MiB per archive (same as the container format), 8 GiB total.
 
-Example log for the container path (per-segment details are included):
+## Media: pixel- and sample-level compression
 
-```json
-{
-  "timestamp": "2026-08-29T07:14:46Z",
-  "mode": "janus-container",
-  "input": "test.json",
-  "original_size": 452930,
-  "compressed_size": 42148,
-  "ratio": 0.0931,
-  "compression_time_s": 0.327,
-  "peak_memory_bytes": 57204736,
-  "segments": [
-    {"index": 0, "payload_offset": 22, "original_size": 452930, "compressed_size": 42126, "algorithm": "brotli-l11", "prefilter": "none", "notation_applied": false, "notation_size_before": 452930, "notation_size_after": 452930, "crc32": 3488069413}
-  ]
-}
-```
+Byte-level compressors cannot shrink a PNG, a WAV or an MP4 much: the redundancy is in
+the pixels and samples, hidden behind the file format's own entropy coding. Janus 0.3
+decodes media and compresses the signal itself.
 
-Each segment entry now also reports whether the Janus Notation prefilter was applied
-(`notation_applied`) and the segment size before/after the notation transform
-(`notation_size_before` / `notation_size_after`).
+| Media | Lossless (`--media lossless`, exact) | `balanced` | `small` |
+|---|---|---|---|
+| PNG / BMP / TIFF / TGA / PNM / QOI | pixels → JPIX or WebP lossless (smaller wins) | same | AVIF q55 (WebP q80 with alpha) |
+| JPEG | kept | AVIF q75 | AVIF q55 |
+| WAV (8/16/24-bit PCM) | samples → FLAC, restored **byte for byte** | FLAC | Opus 96k |
+| MP3 / AAC / Ogg / FLAC | kept | kept | Opus 96k |
+| Video | kept (segments stored, no wasted CPU) | H.265 CRF 23 | AV1 CRF 38 + Opus 96k |
 
-### The Janus Notation prefilter (`prefilter_id = 3`)
+* **JPIX** (`src/media/pixel.rs`): planar split, reversible green subtraction, per-plane best
+  predictor (zero / left / up / average / MED / Paeth), zig-zag residuals, then LZMA or
+  Brotli; 8 and 16 bits per sample, CRC32 of the pixels. It wins on grayscale and
+  synthetic images, WebP lossless usually wins on photos; Janus tries both per image.
+* **Exactness.** `pack --media lossless` + `unpack` gives back every file under its original
+  name and format. WAV files are byte-identical (header and trailer are stored, CRC-checked).
+  Raster images have identical pixels, but the file is re-encoded, so bytes and metadata
+  chunks (ICC, EXIF, text) differ. JPEG, GIF, animated PNG and lossy audio are never touched.
+* **Guard.** Each pixel/sample encoding is compared with a fast byte-level pass of the
+  original and dropped if it is not smaller; segments that look already compressed
+  (entropy > 7.97 bit/byte) are stored instead of spending minutes in LZMA.
+* **Lossy profiles** (`balanced`, `small`, `media batch`) produce new files (`.webp`,
+  `.avif`, `.flac`, `.opus`, `.mp4`); a result is kept only if it is at least 5 % smaller,
+  otherwise the original is copied. Video uses `-fps_mode passthrough`, so every source
+  frame is kept; `--measure` reports PSNR / SSIM against the source, aligned frame by frame.
+* **Scheduling** (`media batch`): videos run one by one on their own lane (each ffmpeg encode
+  is multi-threaded), images and audio are encoded in parallel on the remaining cores.
+  Outputs are written atomically; on an error the original is copied and the error is
+  recorded in the JSON report.
+* **Native vs ffmpeg.** JPIX, WebP, PNG, JPEG, FLAC encode/decode and image PSNR/SSIM are
+  native Rust. Video, Opus/AAC/MP3, AVIF and JPEG XL use an `ffmpeg` / `ffprobe` executable
+  from `PATH` (or `JANUS_FFMPEG` / `JANUS_FFPROBE`); without it lossless mode still works.
 
-Segments can go through [Janus Notation](lib/janus_notation.hpp) before Brotli/LZMA:
-the segment is re-encoded as a token stream (adaptive vocabulary per segment, literal
-escaping for bytes the notation grammar reserves). Vocabulary selection is
-frequency-thresholded rather than a flat top-48: only tokens of 4–16 bytes that occur at
-least `max_token_frequency / 40` times are candidates (capped at 48 slots), so the vocab
-size adapts to the data — a file of uniformly repeated words keeps all 48 slots, while a
-record-based file selects only the handful of structural tokens that recur in essentially
-every record. This matters because mid-frequency long tokens are usually poor candidates:
-Brotli already codes them cheaply via back-references, and substituting them away removes
-match material and makes the compressed stream *larger*. The
-prefilter is adaptive in the same spirit as RLE/Delta — acceptance is two-stage: first a
-cheap entropy pre-gate (the notation stream's order-0 Shannon entropy plus the vocabulary
-table must be at least 1% below the original's, which skips hopeless segments without a
-second compression pass), then a compress trial — the engine actually compresses both the
-raw segment and the notation stream and keeps whichever payload is smaller. This makes the
-decision immune to entropy-estimation error: if token substitution does not beat the
-compression backend on real output size, the segment is stored unmodified and the decision
-is recorded in the segment header.
+## How the codec is chosen (same as 0.2)
 
-On disk, a `prefilter_id = 3` segment payload is laid out as:
+1. Input is split into ~8 MiB segments (safetensors / GGUF headers get their own segment).
+2. Prefilter on a 256 KiB sample: RLE if it shrinks the sample below 85 %,
+   Delta if it lowers entropy by ≥ 0.25 bit/byte.
+3. Codec: by extension (`txt json lua xml html css js md yaml yml` → Brotli,
+   `bin safetensors gguf pth pt ckpt` → LZMA), otherwise entropy of the first 4 KiB
+   (> 7.5 bit/byte → LZMA, else Brotli). With `--trial` both are tried.
+4. Janus Notation is tried on unfiltered segments ≥ 64 bytes and kept only if smaller.
+5. If nothing shrinks the segment it is stored.
 
-```
-[varint] encoding_metadata_length
-[bytes]  encoding_metadata        (adaptive vocab table)
-[varint] notation_stream_length
-[bytes]  Brotli/LZMA stream       (of the notation token stream)
-```
+Folder bundles have no single extension, so the entropy rule (or `--trial`) decides.
 
-Archives written with `prefilter_id = 0/1/2` remain fully readable (old segments never
-contain this framing).
+## Debug output
 
-## Benchmarks (measured, not projected)
+* Progress line: `Compressing 42.0% | 10.00 MB / 23.80 MB | 1.20 MB/s | ETA 11.5s`.
+* `--log file.json`: timestamp, mode, sizes, ratio, time, peak memory and, for compression,
+  per-segment algorithm / prefilter / notation sizes / CRC (same keys as 0.2).
+* `janus inspect --json`: full segment table of any archive.
 
-Measured against `--raw-brotli` (Brotli 11 alone) on the current test corpus:
+## Library
 
-- **Realistic structured JSON** — on a 496 KB synthetic but realistic sensor-telemetry
-  export (2,300 records, repeated keys, categorical values, device/location identifiers)
-  Notation wins by **3.7%** (29,379 vs 30,505 bytes): the notation transform shrinks the
-  segment by 24% and the surviving token stream compresses better than the raw JSON.
-  Expect roughly 3-4% on similar data — Brotli's back-references already capture most
-  record-level repetition, so Notation's advantage concentrates in the small set of
-  very-high-frequency structural tokens.
-- **Highly repetitive structured data** — on a synthetic corpus of 48 ten-letter words
-  repeated uniformly, Notation wins by **34%**. That is the upper bound, not a typical
-  case.
-- **Plain prose / unstructured text** — Notation correctly declines to apply: on
-  `test.json` the compress trial rejects it (Brotli's own context modeling captures more
-  of the structure than token substitution does), and plain English prose fails the
-  entropy pre-gate before the trial even runs. The container carries plain Brotli's
-  payload with only the 22-byte container header as overhead.
+* Rust: `janus::compress_file`, `decompress_file`, `pack_directory`, `unpack_directory`,
+  `list_bundle`, `inspect_archive`, `compress_bytes`, `decompress_bytes`,
+  with `CompressOptions` and a `ProgressObserver` trait (progress, per-segment info, cancellation).
+* Media (Rust): `janus::media::pack::pack_media_directory`, `media::batch::process_directory`,
+  `media::image` (`encode_lossless_file_bytes`, `restore_lossless`, `encode_image`),
+  `media::pixel` (JPIX), `media::audio` (`wav_to_exact_flac`, `transcode_audio`),
+  `media::video::transcode_video`, `media::quality::{psnr, ssim}`.
+* C: `include/janus_lib.h` — same four functions as Janus 0.2.
 
-Because acceptance is decided by real compression output size, these are no-regression
-results: the worst case is matching the best single backend, not losing to it.
+## Tests
 
-### Hidden debug / benchmark flags
+`cargo test` runs 75 unit tests (archive, JPIX, WebP, FLAC/WAV exactness, profiles,
+media pack round trip), CLI tests and the original Janus 0.2 Python integration suite
+(`tests/python/test_integration.py`) against the Rust binary and library.
 
-These skip the Janus container entirely and run a single codec over the whole
-file. They exist for baseline comparisons during development — the output files
-are **not** `.jan` archives. Raw Brotli (quality 11) output is
-`[original size: 8 bytes LE][Brotli stream]`; raw LZMA (level 9) output is
-`[LZMA props: 5 bytes][original size: 8 bytes LE][LZMA stream]`.
+## License
 
-```bash
-janus --raw-brotli input.txt output.br
-janus --raw-brotli -d output.br restored.txt
-janus --raw-lzma input.txt output.lz
-janus --raw-lzma -d output.lz restored.txt
-```
-
-Both support `--log <log.json>` on the compress side.
-
-## What's next
-
-The next planned module is **notation format extensions** — taking Janus Notation beyond
-basic token substitution toward richer structural encodings. No numbers are claimed for it
-yet: anything new will go through the same compression-trial acceptance as the existing
-prefilters, so it ships only if it measurably helps.
-
-## What's in the repo
-
-- `main.cpp` — CLI and the compress/decompress loop
-- `janus_engine.hpp` — format headers, heuristics, segmentation, filters
-- `notation_prefilter.hpp` — lossless Janus Notation prefilter integration
-- `lib/` — `libjanus_notation` (standalone notation encoder/decoder library)
-- `stream_io.hpp` — buffered streaming I/O
-- `C/` — required LZMA SDK sources and headers (public domain, see `LICENSE-LZMA-SDK.txt`)
-- `brotli-1.2.0/` — Brotli sources, headers, and license (MIT)
-- `Makefile` / `CMakeLists.txt` — pick your poison
-- `build_libs.py`, `cmake/`, `tools/` — build wrapper and Windows-hosted Zig cross-toolchains
-- `tests/`, `.github/workflows/build.yml` — native tests and CI
-
-## Important disclaimer
-
-This is basically version 0.0.1. It's better suited for editing, learning, and breaking than for real use. The format will probably change. A lot. Don't archive your only copy of anything with it.
-
-## Why I'm doing this
-
-I set myself a challenge: build a server from scratch, using whatever junk I had lying around, and try to train my own AI model on a custom data/language format. Janus is the first step of that. If you're looking at this and thinking "this is weird," good. It is.
-
-## License stuff
-
-- The original Janus code is MIT licensed — see `LICENSE`.
-- LZMA SDK is public domain — see `LICENSE-LZMA-SDK.txt`.
-- Brotli is MIT licensed — see `brotli-1.2.0/LICENSE`.
-
-## Support & feedback
-
-If you want to support the madness:  
-https://boosty.to/kypisa.verif
-
-If you tried it and have thoughts:  
-https://forms.gle/8nZY7rUxWygbKjt27
-
-If you're editing this project — thank you so much. It means the world to me. <3
+MIT (see `LICENSE`).

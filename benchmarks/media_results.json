@@ -1,0 +1,100 @@
+{
+  "images_audio": [
+    {
+      "file": "cellauto_gray.png",
+      "content": "1024\u00b2 gray, cellular automaton",
+      "original": 71046,
+      "v0_2": 70889,
+      "rust_bytes": 70908,
+      "media_lossless": 39053,
+      "codec": "jpix",
+      "seconds": 4.39
+    },
+    {
+      "file": "fractal.png",
+      "content": "1024\u00d7768 RGB Mandelbrot",
+      "original": 496541,
+      "v0_2": 492119,
+      "rust_bytes": 492257,
+      "media_lossless": 298106,
+      "codec": "webp-lossless",
+      "seconds": 9.26
+    },
+    {
+      "file": "frame_123.png",
+      "content": "1080\u00b2 RGB, real frame from 123.mp4",
+      "original": 732572,
+      "v0_2": 724884,
+      "rust_bytes": 724861,
+      "media_lossless": 247432,
+      "codec": "webp-lossless",
+      "seconds": 7.65
+    },
+    {
+      "file": "ui_testsrc.png",
+      "content": "1280\u00d7720 RGB test pattern",
+      "original": 106840,
+      "v0_2": 95076,
+      "rust_bytes": 95125,
+      "media_lossless": 55713,
+      "codec": "webp-lossless",
+      "seconds": 1.32
+    },
+    {
+      "file": "screenshot.bmp",
+      "content": "1920\u00d71080 RGB BMP (24-bit)",
+      "original": 6220854,
+      "v0_2": 169803,
+      "rust_bytes": 169728,
+      "media_lossless": 123877,
+      "codec": "webp-lossless",
+      "seconds": 2.61
+    },
+    {
+      "file": "audio_123.wav",
+      "content": "PCM 16-bit 48 kHz stereo, audio track of 123.mp4",
+      "original": 3432526,
+      "v0_2": 3174335,
+      "rust_bytes": 3194554,
+      "media_lossless": 2526529,
+      "codec": "flac",
+      "seconds": 0.23
+    },
+    {
+      "file": "pink_noise.wav",
+      "content": "PCM 16-bit 48 kHz stereo pink noise",
+      "original": 960078,
+      "v0_2": 386919,
+      "rust_bytes": 387335,
+      "media_lossless": 356064,
+      "codec": "flac",
+      "seconds": 0.04
+    },
+    {
+      "file": "sine.wav",
+      "content": "PCM 16-bit 44.1 kHz stereo 440 Hz tone",
+      "original": 1411278,
+      "v0_2": 6877,
+      "rust_bytes": 6877,
+      "media_lossless": 6831,
+      "codec": "bytes (guard)",
+      "seconds": 0.18
+    }
+  ],
+  "video_123_mp4": {
+    "h265": {
+      "encoder": "libx265",
+      "size": 15490747,
+      "seconds": 102.9,
+      "psnr_db": 41.894575,
+      "ssim": 0.986596
+    },
+    "av1": {
+      "encoder": "libsvtav1",
+      "size": 12374948,
+      "seconds": 43.0,
+      "psnr_db": 41.479027,
+      "ssim": 0.983994
+    }
+  }
+}
