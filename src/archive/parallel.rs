@@ -4,8 +4,6 @@ use std::sync::{Arc, Mutex};
 
 /// Runs `work` over a stream of jobs on `threads` workers and hands results to
 /// `consume` strictly in submission order, keeping at most `2 * threads` jobs in flight.
-///
-/// This is the Rust counterpart of the original thread pool plus reorder buffer.
 pub fn run_ordered<Job, Output, Error>(
     threads: usize,
     mut next_job: impl FnMut() -> Result<Option<Job>, Error>,
@@ -99,8 +97,7 @@ where
     })
 }
 
-/// Default worker count: half the available cores, at least one, at most two
-/// (the original engine's default, chosen to bound Brotli/LZMA memory).
+/// Use one or two workers by default to limit memory use during compression.
 pub fn default_threads() -> usize {
     let cores = std::thread::available_parallelism()
         .map(|count| count.get())

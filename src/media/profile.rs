@@ -14,10 +14,10 @@ pub enum MediaProfile {
     /// PCM WAV becomes FLAC, already-lossy files and video are kept untouched.
     #[default]
     Lossless,
-    /// Visually transparent: lossless images as in `lossless`, JPEG -> AVIF q75,
+    /// Balanced: eligible images use lossless WebP, JPEG -> AVIF q75,
     /// video -> H.265 CRF 23 (medium), PCM audio -> FLAC, lossy audio kept.
     Balanced,
-    /// Maximum savings: images -> AVIF q55 (WebP q80 with alpha), video -> AV1 CRF 38
+    /// Smaller output: images -> AVIF q55 (WebP q80 with alpha), video -> AV1 CRF 38
     /// with Opus 96k, all audio -> Opus 96k.
     Small,
 }

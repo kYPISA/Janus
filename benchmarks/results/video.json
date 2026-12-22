@@ -1,0 +1,107 @@
+{
+  "machine": {
+    "os": "Windows 11 10.0.26300",
+    "cpu": "AMD Ryzen 7 5700X 8-Core Processor",
+    "logical_cpus": 16,
+    "python": "3.14.6"
+  },
+  "janus": "janus 0.4.0",
+  "ffmpeg": "ffmpeg version 8.1.2-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "input_bytes": 261567,
+  "frames": 48,
+  "fps": 24,
+  "warmups": 1,
+  "runs": 5,
+  "results": {
+    "balanced": {
+      "video": "hevc",
+      "audio": "aac",
+      "quality": {
+        "psnr_db": 44.441194,
+        "ssim": 0.994887
+      },
+      "equal_stream_hashes": 5,
+      "janus": {
+        "seconds": [
+          0.40642,
+          0.401894,
+          0.398219,
+          0.408814,
+          0.404304
+        ],
+        "median_s": 0.404304,
+        "sizes": [
+          163186,
+          163186,
+          163186,
+          163186,
+          163186
+        ],
+        "bytes": 163186
+      },
+      "ffmpeg": {
+        "seconds": [
+          0.315918,
+          0.316033,
+          0.323519,
+          0.319639,
+          0.314748
+        ],
+        "median_s": 0.316033,
+        "sizes": [
+          163186,
+          163186,
+          163186,
+          163186,
+          163186
+        ],
+        "bytes": 163186
+      }
+    },
+    "small": {
+      "video": "av1",
+      "audio": "opus",
+      "quality": {
+        "psnr_db": 40.197959,
+        "ssim": 0.98752
+      },
+      "equal_stream_hashes": 5,
+      "janus": {
+        "seconds": [
+          0.350721,
+          0.35709,
+          0.35402,
+          0.350442,
+          0.352199
+        ],
+        "median_s": 0.352199,
+        "sizes": [
+          120027,
+          120027,
+          120027,
+          120027,
+          120027
+        ],
+        "bytes": 120027
+      },
+      "ffmpeg": {
+        "seconds": [
+          0.270789,
+          0.27487,
+          0.275377,
+          0.271129,
+          0.275194
+        ],
+        "median_s": 0.27487,
+        "sizes": [
+          120027,
+          120027,
+          120027,
+          120027,
+          120027
+        ],
+        "bytes": 120027
+      }
+    }
+  }
+}

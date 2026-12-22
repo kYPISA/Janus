@@ -1,14 +1,17 @@
 //! Image coding: decode to pixels, lossless pixel candidates (JPIX / WebP lossless),
 //! restore to the original container format, and lossy targets (WebP, JPEG, AVIF, JPEG XL).
 
-use std::io::Cursor;
+use std::io::{BufRead, Cursor, Seek};
 use std::path::Path;
 
-use image::{DynamicImage, ImageFormat};
+use image::{DynamicImage, ImageDecoder, ImageFormat};
 use serde::Serialize;
 
+use crate::archive::EngineSelection;
 use crate::media::ffmpeg::Ffmpeg;
-use crate::media::pixel::{decode_pixels, encode_pixels, PixelData, PixelImage, PixelLayout};
+use crate::media::pixel::{
+    decode_pixels, encode_pixels_with, PixelData, PixelEncodeInfo, PixelImage, PixelLayout,
+};
 use crate::media::MediaError;
 
 const WEBP_MAX_DIMENSION: u32 = 16383;
@@ -49,7 +52,7 @@ impl RestoreFormat {
         }
     }
 
-    fn image_format(self) -> ImageFormat {
+    pub(crate) fn image_format(self) -> ImageFormat {
         match self {
             RestoreFormat::Png => ImageFormat::Png,
             RestoreFormat::Bmp => ImageFormat::Bmp,
@@ -185,14 +188,77 @@ pub fn decode_image(bytes: &[u8]) -> Result<DynamicImage, MediaError> {
     image::load_from_memory(bytes).map_err(image_error)
 }
 
-fn is_animated_png(bytes: &[u8]) -> bool {
-    bytes
-        .windows(4)
-        .take(1 << 20)
-        .any(|window| window == b"acTL")
+/// Header checks shared by the preview, archive encoder and batch converter.
+/// A single decoded frame cannot represent an animation or a whole TIFF stack.
+pub(crate) struct RasterInfo {
+    pub color: image::ColorType,
+    pub multiple_frames: bool,
+    pub keep: Option<&'static str>,
 }
 
-fn webp_lossless(pixels: &PixelImage) -> Option<Vec<u8>> {
+pub(crate) fn inspect_raster<R: BufRead + Seek>(
+    extension: &str,
+    mut input: R,
+) -> Result<RasterInfo, MediaError> {
+    fn inspect(
+        mut decoder: impl ImageDecoder,
+        keep: Option<&'static str>,
+    ) -> Result<RasterInfo, MediaError> {
+        let multiple_frames = keep.is_some();
+        let color = decoder.color_type();
+        let (width, height) = decoder.dimensions();
+        let keep = if u64::from(width) * u64::from(height) > super::pixel::MAX_PIXELS {
+            Some("dimensions exceed the raster limit")
+        } else if keep.is_some() {
+            keep
+        } else if decoder.orientation().map_err(image_error)?
+            != image::metadata::Orientation::NoTransforms
+        {
+            Some("image orientation metadata")
+        } else if decoder.icc_profile().map_err(image_error)?.is_some() {
+            Some("embedded ICC profile")
+        } else if decoder.exif_metadata().map_err(image_error)?.is_some() {
+            Some("embedded EXIF metadata")
+        } else if matches!(color, image::ColorType::Rgb32F | image::ColorType::Rgba32F) {
+            Some("floating-point samples")
+        } else {
+            None
+        };
+        Ok(RasterInfo {
+            color,
+            multiple_frames,
+            keep,
+        })
+    }
+    if extension == "png" {
+        let decoder = image::codecs::png::PngDecoder::new(input).map_err(image_error)?;
+        let animated = decoder.is_apng().map_err(image_error)?;
+        return inspect(decoder, animated.then_some("animated PNG"));
+    }
+    if extension == "webp" {
+        let decoder = image::codecs::webp::WebPDecoder::new(input).map_err(image_error)?;
+        let animated = decoder.has_animation();
+        return inspect(decoder, animated.then_some("animated WebP"));
+    }
+    let format = match extension {
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        _ => RestoreFormat::from_extension(extension)
+            .ok_or_else(|| MediaError::Unsupported(extension.into()))?
+            .image_format(),
+    };
+    let mut keep = None;
+    if format == ImageFormat::Tiff {
+        let decoder = tiff::decoder::Decoder::new(&mut input).map_err(image_error)?;
+        keep = decoder.more_images().then_some("multi-page TIFF");
+        input.rewind().map_err(image_error)?;
+    }
+    let decoder = image::ImageReader::with_format(input, format)
+        .into_decoder()
+        .map_err(image_error)?;
+    inspect(decoder, keep)
+}
+
+fn webp_lossless(pixels: &PixelImage, selection: EngineSelection) -> Option<Vec<u8>> {
     let PixelData::U8(samples) = &pixels.data else {
         return None;
     };
@@ -209,8 +275,10 @@ fn webp_lossless(pixels: &PixelImage) -> Option<Vec<u8>> {
         }
         PixelLayout::GrayAlpha => {
             expanded = samples
-                .chunks_exact(2)
-                .flat_map(|pair| [pair[0], pair[0], pair[0], pair[1]])
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|&[gray, alpha]| [gray, gray, gray, alpha])
                 .collect();
             (expanded.as_slice(), true)
         }
@@ -222,8 +290,12 @@ fn webp_lossless(pixels: &PixelImage) -> Option<Vec<u8>> {
     };
     let mut config = webp::WebPConfig::new().ok()?;
     config.lossless = 1;
-    config.quality = 100.0;
-    config.method = 6;
+    // In lossless mode these settings trade encoder effort for file size.
+    (config.quality, config.method) = match selection {
+        EngineSelection::Fast => (50.0, 2),
+        EngineSelection::Heuristic => (80.0, 4),
+        EngineSelection::Trial => (100.0, 6),
+    };
     config.exact = 1;
     encoder
         .encode_advanced(&config)
@@ -237,28 +309,36 @@ fn decode_webp_lossless(data: &[u8], layout: PixelLayout) -> Result<PixelImage, 
         .ok_or_else(|| MediaError::Corrupt("WebP stream".into()))?;
     let (width, height) = (decoded.width(), decoded.height());
     let source: &[u8] = &decoded;
-    let stride = if decoded.is_alpha() { 4 } else { 3 };
-    let samples: Vec<u8> = match layout {
-        PixelLayout::Rgb if stride == 3 => source.to_vec(),
-        PixelLayout::Rgb if stride == 4 => source
-            .chunks_exact(4)
-            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+    let samples = match (layout, decoded.is_alpha()) {
+        (PixelLayout::Rgb, false) | (PixelLayout::Rgba, true) => source.to_vec(),
+        (PixelLayout::Rgb, true) => source
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b, _]| [r, g, b])
             .collect(),
-        PixelLayout::Rgba if stride == 4 => source.to_vec(),
-        PixelLayout::Rgba if stride == 3 => source
-            .chunks_exact(3)
-            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+        (PixelLayout::Rgba, false) => source
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, 255])
             .collect(),
-        PixelLayout::Gray => source.chunks_exact(stride).map(|pixel| pixel[0]).collect(),
-        PixelLayout::GrayAlpha if stride == 4 => source
-            .chunks_exact(4)
-            .flat_map(|pixel| [pixel[0], pixel[3]])
+        (PixelLayout::Gray, alpha) => source
+            .chunks_exact(if alpha { 4 } else { 3 })
+            .map(|pixel| pixel[0])
             .collect(),
-        PixelLayout::GrayAlpha if stride == 3 => source
-            .chunks_exact(3)
-            .flat_map(|pixel| [pixel[0], 255])
+        (PixelLayout::GrayAlpha, true) => source
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[gray, _, _, alpha]| [gray, alpha])
             .collect(),
-        _ => return Err(MediaError::Corrupt("WebP channel layout mismatch".into())),
+        (PixelLayout::GrayAlpha, false) => source
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[gray, _, _]| [gray, 255])
+            .collect(),
     };
     let image = PixelImage {
         width,
@@ -270,7 +350,6 @@ fn decode_webp_lossless(data: &[u8], layout: PixelLayout) -> Result<PixelImage, 
     Ok(image)
 }
 
-
 /// Result of lossless pixel coding.
 #[derive(Debug, Clone, Serialize)]
 pub struct PixelEncoded {
@@ -281,6 +360,8 @@ pub struct PixelEncoded {
     pub height: u32,
     pub original_size: u64,
     pub encoded_size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jpix: Option<PixelEncodeInfo>,
     #[serde(skip)]
     pub data: Vec<u8>,
 }
@@ -296,9 +377,20 @@ pub fn encode_lossless_file_bytes(
     let Some(restore) = RestoreFormat::from_extension(extension) else {
         return Ok(None);
     };
-    if restore == RestoreFormat::Png && is_animated_png(bytes) {
+    if !matches!(
+        inspect_raster(extension, Cursor::new(bytes)),
+        Ok(RasterInfo { keep: None, .. })
+    ) {
         return Ok(None);
     }
+    encode_raster(restore, bytes, EngineSelection::Heuristic)
+}
+
+pub(crate) fn encode_raster(
+    restore: RestoreFormat,
+    bytes: &[u8],
+    selection: EngineSelection,
+) -> Result<Option<PixelEncoded>, MediaError> {
     let image = match image::load_from_memory_with_format(bytes, restore.image_format()) {
         Ok(image) => image,
         Err(_) => return Ok(None),
@@ -308,14 +400,37 @@ pub fn encode_lossless_file_bytes(
         Err(_) => return Ok(None),
     };
     drop(image);
-    let (jpix, webp) = rayon::join(|| encode_pixels(&pixels), || webp_lossless(&pixels));
-    let (jpix, _) = jpix?;
-    let (codec, data) = match webp {
-        Some(webp) if webp.len() < jpix.len() => (PixelCodec::WebpLossless, webp),
-        _ => (PixelCodec::Jpix, jpix),
+    let (jpix, webp) = rayon::join(
+        || encode_pixels_with(&pixels, selection),
+        || {
+            let webp = webp_lossless(&pixels, selection);
+            if selection != EngineSelection::Trial {
+                return webp;
+            }
+            // Higher effort doesn't always produce a smaller lossless stream.
+            webp.into_iter()
+                .chain(webp_lossless(&pixels, EngineSelection::Heuristic))
+                .chain(webp_lossless(&pixels, EngineSelection::Fast))
+                .min_by_key(Vec::len)
+        },
+    );
+    let (jpix, info) = jpix?;
+    let (codec, data, jpix) = match webp {
+        Some(webp) if webp.len() < jpix.len() => (PixelCodec::WebpLossless, webp, None),
+        _ => (PixelCodec::Jpix, jpix, Some(info)),
     };
     if data.len() as u64 >= bytes.len() as u64 {
         return Ok(None);
+    }
+    // Some writers only support a subset of the channel layouts their
+    // decoders accept. Prove the round trip before discarding such inputs.
+    if restore != RestoreFormat::Png {
+        let recovered = restore_lossless(codec, pixels.layout, restore, &data)?;
+        let decoded = image::load_from_memory_with_format(&recovered, restore.image_format())
+            .map_err(image_error)?;
+        if to_pixels(&decoded)? != pixels {
+            return Ok(None);
+        }
     }
     Ok(Some(PixelEncoded {
         codec,
@@ -325,6 +440,7 @@ pub fn encode_lossless_file_bytes(
         height: pixels.height,
         original_size: bytes.len() as u64,
         encoded_size: data.len() as u64,
+        jpix,
         data,
     }))
 }
@@ -340,6 +456,11 @@ pub fn restore_lossless(
         PixelCodec::Jpix => decode_pixels(data)?,
         PixelCodec::WebpLossless => decode_webp_lossless(data, layout)?,
     };
+    if pixels.layout != layout {
+        return Err(MediaError::Corrupt(
+            "image layout disagrees with manifest".into(),
+        ));
+    }
     let image = from_pixels(pixels)?;
     let mut output = Cursor::new(Vec::new());
     if restore == RestoreFormat::Png {
@@ -445,8 +566,8 @@ pub fn encode_image(
         ImageTarget::Jpeg => encode_jpeg(image, quality),
         ImageTarget::Webp => encode_webp_lossy(image, quality),
         ImageTarget::WebpLossless => {
-            let pixels = to_pixels(&DynamicImage::ImageRgba8(image.to_rgba8()))?;
-            webp_lossless(&pixels)
+            let pixels = to_pixels(image)?;
+            webp_lossless(&pixels, EngineSelection::Trial)
                 .ok_or_else(|| MediaError::Unsupported("WebP lossless input".into()))
         }
         ImageTarget::Png => {
@@ -540,7 +661,7 @@ mod tests {
             layout: PixelLayout::Gray,
             data: PixelData::U8(samples),
         };
-        let data = webp_lossless(&pixels).unwrap();
+        let data = webp_lossless(&pixels, EngineSelection::Heuristic).unwrap();
         assert_eq!(
             decode_webp_lossless(&data, PixelLayout::Gray).unwrap(),
             pixels

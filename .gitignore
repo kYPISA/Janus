@@ -3,3 +3,8 @@
 *.jan
 *.unjan
 /benchmarks/media/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+*.pdb

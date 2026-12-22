@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::media::ffmpeg::{Ffmpeg, MediaInfo};
+use crate::media::ffmpeg::{Ffmpeg, MediaInfo, VideoQuality};
 use crate::media::MediaError;
 
 /// Video codec family.
@@ -56,6 +56,14 @@ impl VideoSettings {
         }
     }
 
+    // The encoder and the reference for quality measurements must see the
+    // same resize. YUV 4:2:0 encoders also require an even height.
+    fn scale_filter(&self, info: &MediaInfo) -> Option<String> {
+        let limit = self.max_height?;
+        let height = info.video()?.height?;
+        (height > limit).then(|| format!("scale=-2:{}:flags=lanczos", limit & !1))
+    }
+
     /// File extension of the produced container.
     pub fn extension(&self) -> &'static str {
         match self.codec {
@@ -80,6 +88,21 @@ fn encoder_arguments(
     ffmpeg: &Ffmpeg,
     settings: &VideoSettings,
 ) -> Result<(String, Vec<String>), MediaError> {
+    let max_crf = match settings.codec {
+        VideoCodec::H264 | VideoCodec::H265 => 51,
+        VideoCodec::Av1 | VideoCodec::Vp9 => 63,
+    };
+    if settings.crf > max_crf {
+        return Err(MediaError::Unsupported(format!(
+            "CRF must be between 0 and {max_crf} for {:?}",
+            settings.codec
+        )));
+    }
+    if settings.max_height.is_some_and(|height| height < 2) {
+        return Err(MediaError::Unsupported(
+            "max-height must be at least 2".into(),
+        ));
+    }
     let crf = settings.crf.to_string();
     let named = |speed: Speed| match speed {
         Speed::Fast => "fast",
@@ -207,6 +230,22 @@ fn audio_arguments(info: &MediaInfo, settings: &VideoSettings) -> Vec<String> {
     }
 }
 
+pub(crate) fn check_encoders(
+    ffmpeg: &Ffmpeg,
+    info: &MediaInfo,
+    settings: &VideoSettings,
+) -> Result<(), MediaError> {
+    encoder_arguments(ffmpeg, settings)?;
+    if audio_arguments(info, settings)
+        .iter()
+        .any(|arg| arg == "libopus")
+        && !ffmpeg.has_encoder("libopus")
+    {
+        return Err(MediaError::Unsupported("ffmpeg lacks libopus".into()));
+    }
+    Ok(())
+}
+
 /// Builds the full ffmpeg argument list for a video encode.
 pub fn build_arguments(
     ffmpeg: &Ffmpeg,
@@ -221,16 +260,8 @@ pub fn build_arguments(
     arguments.push(encoder.clone().into());
     arguments.extend(codec_arguments.into_iter().map(OsString::from));
     arguments.extend(["-pix_fmt", "yuv420p", "-fps_mode", "passthrough"].map(OsString::from));
-    if let (Some(limit), Some(height)) = (
-        settings.max_height,
-        info.video().and_then(|video| video.height),
-    ) {
-        if height > limit {
-            arguments.extend([
-                "-vf".into(),
-                format!("scale=-2:{limit}:flags=lanczos").into(),
-            ]);
-        }
+    if let Some(scale) = settings.scale_filter(info) {
+        arguments.extend(["-vf".into(), scale.into()]);
     }
     arguments.extend(
         audio_arguments(info, settings)
@@ -253,32 +284,103 @@ pub fn transcode_video(
     progress: &(dyn Fn(f64) + Sync),
     cancel: &AtomicBool,
 ) -> Result<VideoReport, MediaError> {
-    let started = Instant::now();
     let info = ffmpeg.probe(input)?;
+    transcode_probed(ffmpeg, &info, output, settings, progress, cancel)
+}
+
+pub fn transcode_probed(
+    ffmpeg: &Ffmpeg,
+    info: &MediaInfo,
+    output: &Path,
+    settings: &VideoSettings,
+    progress: &(dyn Fn(f64) + Sync),
+    cancel: &AtomicBool,
+) -> Result<VideoReport, MediaError> {
+    transcode_with_metrics(ffmpeg, info, output, settings, progress, cancel, false)
+        .map(|(report, _)| report)
+}
+
+/// Optionally measure the staged video before replacing the output. When
+/// downscaling, scores describe compression relative to the resized source.
+pub fn transcode_with_metrics(
+    ffmpeg: &Ffmpeg,
+    info: &MediaInfo,
+    output: &Path,
+    settings: &VideoSettings,
+    progress: &(dyn Fn(f64) + Sync),
+    cancel: &AtomicBool,
+    measure: bool,
+) -> Result<(VideoReport, Option<VideoQuality>), MediaError> {
+    let started = Instant::now();
+    let input = &info.path;
     if info.video().is_none() {
         return Err(MediaError::Unsupported(format!(
             "{} has no video stream",
             input.display()
         )));
     }
-    let (encoder, arguments) = build_arguments(ffmpeg, &info, input, output, settings)?;
-    ffmpeg.run(&arguments, info.duration_s, progress, cancel)?;
-    let output_size = std::fs::metadata(output)
-        .map_err(|error| MediaError::io(format!("stat {}", output.display()), error))?
-        .len();
+    let (encoder, arguments) = build_arguments(ffmpeg, info, input, output, settings)?;
+    let (output_size, (elapsed_s, quality)) = ffmpeg.run_to_file_checked(
+        input,
+        arguments,
+        info.duration_s,
+        progress,
+        cancel,
+        |staged| {
+            let elapsed_s = started.elapsed().as_secs_f64();
+            let quality = if measure {
+                Some(ffmpeg.measure_video_scaled(
+                    input,
+                    staged,
+                    settings.scale_filter(info).as_deref(),
+                )?)
+            } else {
+                None
+            };
+            Ok((elapsed_s, quality))
+        },
+    )?;
     let input_size = std::fs::metadata(input)
         .map(|metadata| metadata.len())
         .unwrap_or(info.size);
-    Ok(VideoReport {
+    let report = VideoReport {
         encoder,
         input_size,
         output_size,
-        elapsed_s: started.elapsed().as_secs_f64(),
+        elapsed_s,
         duration_s: info.duration_s,
         ratio: if input_size > 0 {
             output_size as f64 / input_size as f64
         } else {
             0.0
         },
-    })
+    };
+    Ok((report, quality))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::ffmpeg::StreamInfo;
+
+    #[test]
+    fn scaling_respects_the_height_limit_without_upscaling() {
+        let info = MediaInfo {
+            streams: vec![StreamInfo {
+                kind: "video".into(),
+                height: Some(270),
+                ..StreamInfo::default()
+            }],
+            ..MediaInfo::default()
+        };
+        let mut settings = VideoSettings::new(VideoCodec::H265, 23, Speed::Medium);
+        assert!(settings.scale_filter(&info).is_none());
+        settings.max_height = Some(480);
+        assert!(settings.scale_filter(&info).is_none());
+        settings.max_height = Some(181);
+        assert_eq!(
+            settings.scale_filter(&info).as_deref(),
+            Some("scale=-2:180:flags=lanczos")
+        );
+    }
 }

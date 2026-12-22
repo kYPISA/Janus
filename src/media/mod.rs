@@ -8,6 +8,7 @@ pub mod ffmpeg;
 pub mod image;
 pub mod pack;
 pub mod pixel;
+pub mod plan;
 pub mod profile;
 pub mod quality;
 pub mod video;
@@ -53,6 +54,26 @@ impl MediaError {
     }
 }
 
+// Keep the target extension so FFmpeg can choose the correct muxer.
+fn temporary_for(destination: &Path) -> Result<tempfile::TempPath, MediaError> {
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|error| MediaError::io(format!("create {}", parent.display()), error))?;
+    let suffix = destination
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    let file = tempfile::Builder::new()
+        .prefix(".janus-tmp-")
+        .suffix(&suffix)
+        .tempfile_in(parent)
+        .map_err(|error| MediaError::io("create temporary file", error))?;
+    Ok(file.into_temp_path())
+}
+
 /// Broad media category used to route a file to a lane and codec family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -82,7 +103,18 @@ pub const ENCODING_WEBP_LOSSLESS: u8 = 2;
 /// Bundle encoding id: FLAC samples plus WAV header/trailer, restored byte-exact.
 pub const ENCODING_FLAC_WAV: u8 = 3;
 
-/// Restores the original file bytes of an encoded bundle entry.
+pub(crate) fn valid_encoding(encoding: &crate::archive::bundle::EntryEncoding) -> bool {
+    match encoding.codec {
+        ENCODING_JPIX | ENCODING_WEBP_LOSSLESS => {
+            pixel::PixelLayout::from_byte(encoding.layout).is_some()
+                && image::RestoreFormat::from_byte(encoding.restore).is_some()
+        }
+        ENCODING_FLAC_WAV => encoding.layout == 0 && encoding.restore == 0,
+        _ => false,
+    }
+}
+
+/// Restores a raster to the original format or an exact WAV to its original bytes.
 pub fn restore_bundle_entry(
     encoding: &crate::archive::bundle::EntryEncoding,
     data: &[u8],

@@ -1,0 +1,60 @@
+{
+  "machine": {
+    "os": "Windows 11 10.0.26300",
+    "cpu": "AMD Ryzen 7 5700X 8-Core Processor",
+    "logical_cpus": 16,
+    "python": "3.14.6"
+  },
+  "tools": {
+    "janus": "janus 0.4.0",
+    "baseline": "janus 0.3.0"
+  },
+  "warmups": 1,
+  "runs": 5,
+  "input_bytes": 134217728,
+  "archive_bytes": 17826551,
+  "segments": 17,
+  "results": {
+    "list": {
+      "seconds": [
+        0.023379,
+        0.021999,
+        0.022466,
+        0.021818,
+        0.021688
+      ],
+      "median_s": 0.021999,
+      "min_s": 0.021688,
+      "max_s": 0.023379,
+      "max_peak_bytes": 28561408
+    },
+    "verify": {
+      "seconds": [
+        0.088104,
+        0.084952,
+        0.086028,
+        0.087926,
+        0.084852
+      ],
+      "median_s": 0.086028,
+      "min_s": 0.084852,
+      "max_s": 0.088104,
+      "mib_per_s": 1487.889,
+      "max_peak_bytes": 45936640
+    },
+    "baseline-list": {
+      "seconds": [
+        0.097961,
+        0.096436,
+        0.096988,
+        0.095772,
+        0.097113
+      ],
+      "median_s": 0.096988,
+      "min_s": 0.095772,
+      "max_s": 0.097961,
+      "max_peak_bytes": 51322880
+    }
+  },
+  "tail_corruption_detected": true
+}

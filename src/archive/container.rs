@@ -1,8 +1,9 @@
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::archive::analysis::{AnalysisEngine, CpuAnalysis};
@@ -57,8 +58,8 @@ pub struct CompressOptions {
     pub selection: EngineSelection,
     /// Target segment size in bytes (1..=16 MiB).
     pub segment_size: usize,
-    /// Store segments that look already compressed (byte entropy > 7.97) instead of
-    /// running Brotli/LZMA on them. Off by default to keep 0.2 behaviour.
+    /// Give high-entropy media a fast pass and store it if compression
+    /// does not help. Disabled by default for ordinary file compression.
     pub store_incompressible: bool,
 }
 
@@ -80,7 +81,7 @@ impl CompressOptions {
         } else {
             self.threads
         };
-        requested.clamp(1, segments.max(1))
+        requested.clamp(1, segments.clamp(1, 16))
     }
 }
 
@@ -126,7 +127,10 @@ pub(crate) fn compress_source_to(
 ) -> Result<CompressReport, ArchiveError> {
     let started = Instant::now();
     let total = source.len();
-    let mut probe = vec![0u8; (total as usize).min(PLAN_HEADER_PROBE)];
+    if total > MAX_OUTPUT_SIZE {
+        return Err(ArchiveError::OutputTooLarge);
+    }
+    let mut probe = vec![0u8; total.min(PLAN_HEADER_PROBE as u64) as usize];
     source.read_at(0, &mut probe)?;
     let plan = plan_for_input(name_hint, &probe, total, options.segment_size)?;
     let segment_count =
@@ -353,8 +357,10 @@ fn parse_table(file: &mut BufReader<File>, file_size: u64) -> Result<ParsedTable
             let mut table = vec![0u8; count * DESCRIPTOR_LEN];
             read_exact_or(file, &mut table, "segment table")?;
             table
-                .chunks_exact(DESCRIPTOR_LEN)
-                .map(SegmentDescriptor::parse)
+                .as_chunks::<DESCRIPTOR_LEN>()
+                .0
+                .iter()
+                .map(|bytes| SegmentDescriptor::parse(bytes))
                 .collect::<Vec<_>>()
         }
         VERSION_V2 => {
@@ -364,8 +370,10 @@ fn parse_table(file: &mut BufReader<File>, file_size: u64) -> Result<ParsedTable
             let mut table = vec![0u8; count * LEGACY_DESCRIPTOR_LEN];
             read_exact_or(file, &mut table, "legacy segment table")?;
             table
-                .chunks_exact(LEGACY_DESCRIPTOR_LEN)
-                .map(SegmentDescriptor::parse_legacy)
+                .as_chunks::<LEGACY_DESCRIPTOR_LEN>()
+                .0
+                .iter()
+                .map(|bytes| SegmentDescriptor::parse_legacy(bytes))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| ArchiveError::Corrupt("legacy descriptor out of range"))?
         }
@@ -546,6 +554,167 @@ pub fn decode_segment_payload(
     Ok(decoded)
 }
 
+/// Reads verified segments on demand. A listing asks for one segment at a time.
+/// Full reads decode at most one batch of workers ahead of the consumer.
+pub(crate) struct DecodedArchive<'a> {
+    reader: BufReader<File>,
+    table: ParsedTable,
+    next: usize,
+    workers: Option<rayon::ThreadPool>,
+    ready: std::vec::IntoIter<Result<Vec<u8>, ArchiveError>>,
+    current: Cursor<Vec<u8>>,
+    consumed: u64,
+    observer: &'a dyn ProgressObserver,
+    started: Instant,
+    failure: Option<ArchiveError>,
+}
+
+impl<'a> DecodedArchive<'a> {
+    pub(crate) fn open(
+        path: &Path,
+        threads: usize,
+        observer: &'a dyn ProgressObserver,
+    ) -> Result<Self, ArchiveError> {
+        let started = Instant::now();
+        let (reader, table) = open_archive(path)?;
+        let count = if threads == 0 {
+            default_threads()
+        } else {
+            threads
+        }
+        .min(table.descriptors.len())
+        .min(16);
+        let workers = if count > 1 {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(count)
+                    .build()
+                    .map_err(|error| ArchiveError::Backend(format!("decoder workers: {error}")))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            reader,
+            table,
+            next: 0,
+            workers,
+            ready: Vec::new().into_iter(),
+            current: Cursor::default(),
+            consumed: 0,
+            observer,
+            started,
+            failure: None,
+        })
+    }
+
+    pub(crate) fn mode(&self) -> ContainerMode {
+        self.table.mode
+    }
+
+    pub(crate) fn remaining(&self) -> u64 {
+        self.table.original_size - self.consumed
+    }
+
+    pub(crate) fn report(&self) -> DecompressReport {
+        DecompressReport {
+            version: self.table.version,
+            mode: self.table.mode,
+            original_size: self.table.original_size,
+            compressed_size: self.table.file_size,
+            segment_count: self.table.descriptors.len(),
+            elapsed_s: self.started.elapsed().as_secs_f64(),
+        }
+    }
+
+    fn next_segment(&mut self) -> Result<Option<Vec<u8>>, ArchiveError> {
+        if self.ready.len() == 0 && self.next == self.table.descriptors.len() {
+            return Ok(None);
+        }
+        if self.observer.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
+        if let Some(result) = self.ready.next() {
+            return result.map(Some);
+        }
+        let count = self
+            .workers
+            .as_ref()
+            .map_or(1, rayon::ThreadPool::current_num_threads);
+        let end = (self.next + count).min(self.table.descriptors.len());
+        let mut jobs = Vec::with_capacity(end - self.next);
+        for index in self.next..end {
+            let descriptor = self.table.descriptors[index];
+            let mut payload = vec![0u8; descriptor.compressed_size as usize];
+            read_exact_or(&mut self.reader, &mut payload, "segment payload")?;
+            jobs.push((index, descriptor, payload));
+        }
+        self.next = end;
+        let decode = |(index, descriptor, payload): (usize, SegmentDescriptor, Vec<u8>)| {
+            decode_segment_payload(index, &descriptor, &payload)
+        };
+        if let Some(pool) = &self.workers {
+            let results = pool.install(|| jobs.into_par_iter().map(decode).collect::<Vec<_>>());
+            self.ready = results.into_iter();
+            self.ready.next().transpose()
+        } else {
+            jobs.pop().map(decode).transpose()
+        }
+    }
+
+    /// Keep the segment error (including its number) when a manifest parser
+    /// maps an underlying read error to a generic truncated-entry message.
+    pub(crate) fn read_with<T>(
+        &mut self,
+        consume: impl FnOnce(&mut Self) -> Result<T, ArchiveError>,
+    ) -> Result<T, ArchiveError> {
+        let result = consume(self);
+        match self.failure.take() {
+            Some(error) => Err(error),
+            None => result,
+        }
+    }
+
+    pub(crate) fn copy_to(&mut self, sink: &mut dyn Write) -> Result<(), ArchiveError> {
+        while let Some(bytes) = self.next_segment()? {
+            sink.write_all(&bytes)
+                .context(|| "cannot write decoded output".to_string())?;
+            self.consumed += bytes.len() as u64;
+            self.observer
+                .on_progress(self.consumed, self.table.original_size);
+        }
+        sink.flush()
+            .context(|| "cannot flush decoded output".to_string())
+    }
+}
+
+impl Read for DecodedArchive<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.current.position() == self.current.get_ref().len() as u64 {
+            self.current = Cursor::default();
+            match self.next_segment() {
+                Ok(Some(bytes)) => self.current = Cursor::new(bytes),
+                Ok(None) => return Ok(0),
+                Err(error) => {
+                    let message = error.to_string();
+                    self.failure = Some(error);
+                    return Err(std::io::Error::other(message));
+                }
+            }
+        }
+        let count = self.current.read(buf)?;
+        self.consumed += count as u64;
+        if self.current.position() == self.current.get_ref().len() as u64 {
+            self.observer
+                .on_progress(self.consumed, self.table.original_size);
+        }
+        Ok(count)
+    }
+}
+
 /// Decodes the archive at `input` into `sink`, segment by segment, in order.
 pub fn decompress_to_writer(
     input: &Path,
@@ -553,56 +722,9 @@ pub fn decompress_to_writer(
     threads: usize,
     observer: &dyn ProgressObserver,
 ) -> Result<DecompressReport, ArchiveError> {
-    let started = Instant::now();
-    let (mut reader, table) = open_archive(input)?;
-    reader
-        .seek(SeekFrom::Start(table.payload_start))
-        .context(|| format!("cannot seek {}", input.display()))?;
-    let threads = if threads == 0 {
-        default_threads()
-    } else {
-        threads
-    }
-    .clamp(1, table.descriptors.len().max(1));
-    let total = table.original_size;
-    let mut processed = 0u64;
-    let mut jobs = table.descriptors.iter().copied().enumerate();
-
-    run_ordered(
-        threads,
-        || {
-            if observer.is_cancelled() {
-                return Err(ArchiveError::Cancelled);
-            }
-            let Some((index, descriptor)) = jobs.next() else {
-                return Ok(None);
-            };
-            let mut payload = vec![0u8; descriptor.compressed_size as usize];
-            read_exact_or(&mut reader, &mut payload, "segment payload")?;
-            Ok(Some((index, descriptor, payload)))
-        },
-        |(index, descriptor, payload): (usize, SegmentDescriptor, Vec<u8>)| {
-            decode_segment_payload(index, &descriptor, &payload)
-        },
-        |decoded: Vec<u8>| {
-            sink.write_all(&decoded)
-                .context(|| "cannot write decoded output".to_string())?;
-            processed += decoded.len() as u64;
-            observer.on_progress(processed, total);
-            Ok(())
-        },
-    )?;
-    sink.flush()
-        .context(|| "cannot flush decoded output".to_string())?;
-
-    Ok(DecompressReport {
-        version: table.version,
-        mode: table.mode,
-        original_size: total,
-        compressed_size: table.file_size,
-        segment_count: table.descriptors.len(),
-        elapsed_s: started.elapsed().as_secs_f64(),
-    })
+    let mut decoded = DecodedArchive::open(input, threads, observer)?;
+    decoded.copy_to(sink)?;
+    Ok(decoded.report())
 }
 
 /// Decompresses a single-file container to `output` (atomic, never leaves partial output).
@@ -613,17 +735,17 @@ pub fn decompress_file(
     observer: &dyn ProgressObserver,
 ) -> Result<DecompressReport, ArchiveError> {
     ensure_distinct(input, output)?;
-    let mode = archive_mode(input)?;
-    if mode != ContainerMode::SingleFile {
+    let mut decoded = DecodedArchive::open(input, threads, observer)?;
+    if decoded.mode() != ContainerMode::SingleFile {
         return Err(ArchiveError::WrongContainerKind {
             expected: "single-file",
             found: "directory-bundle",
         });
     }
     let mut writer = AtomicWriter::create(output)?;
-    let report = decompress_to_writer(input, &mut writer, threads, observer)?;
+    decoded.copy_to(&mut writer)?;
     writer.commit()?;
-    Ok(report)
+    Ok(decoded.report())
 }
 
 /// Decompresses container bytes held in memory.
@@ -719,6 +841,41 @@ mod tests {
             compress_bytes(b"abc", Path::new("x"), &options),
             Err(ArchiveError::InvalidSegmentSize(_))
         ));
+    }
+
+    #[test]
+    fn refuses_oversized_streams_before_reading_any_data() {
+        struct SizedSource(u64);
+        impl SegmentSource for SizedSource {
+            fn len(&self) -> u64 {
+                self.0
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> Result<(), ArchiveError> {
+                Err(ArchiveError::Cancelled)
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("existing.jan");
+        std::fs::write(&output, b"preserve").unwrap();
+        let attempt = |size| {
+            compress_source(
+                &SizedSource(size),
+                Path::new(""),
+                ContainerMode::DirectoryBundle,
+                &output,
+                &CompressOptions::default(),
+                &NoProgress,
+            )
+        };
+        assert!(matches!(
+            attempt(MAX_OUTPUT_SIZE),
+            Err(ArchiveError::Cancelled)
+        ));
+        assert!(matches!(
+            attempt(MAX_OUTPUT_SIZE + 1),
+            Err(ArchiveError::OutputTooLarge)
+        ));
+        assert_eq!(std::fs::read(&output).unwrap(), b"preserve");
     }
 
     #[test]

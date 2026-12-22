@@ -1,12 +1,10 @@
-//! C ABI compatible with `janus_lib.h` from Janus 0.2, plus directory bundle calls.
+//! C interface for file and directory archives. See `include/janus_lib.h`.
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use std::path::Path;
-
-use crate::archive::fsio::ensure_distinct;
+use crate::archive::fsio::ensure_report_path;
 use crate::archive::{
     archive_mode, compress_file, decompress_file, pack_directory, unpack_directory, ArchiveError,
     BenchmarkLog, CompressOptions, ContainerMode, NoProgress,
@@ -62,16 +60,18 @@ unsafe fn optional_path(pointer: *const c_char, name: &str) -> Result<Option<Pat
 
 fn check_log(log: &Option<PathBuf>, input: &Path, output: &Path) -> Result<(), String> {
     if let Some(log) = log {
-        ensure_distinct(input, log).map_err(describe)?;
-        ensure_distinct(output, log).map_err(describe)?;
+        ensure_report_path(input, output, log).map_err(describe)?;
     }
     Ok(())
 }
 
-fn write_log(log: Option<PathBuf>, entry: BenchmarkLog) {
+fn write_log(log: Option<PathBuf>, entry: BenchmarkLog) -> Result<(), String> {
     if let Some(path) = log {
-        let _ignored = entry.write_to(&path);
+        entry
+            .write_to(&path)
+            .map_err(|error| format!("output saved, but writing the log failed: {error}"))?;
     }
+    Ok(())
 }
 
 fn threads_arg(thread_count: c_int) -> Result<usize, String> {
@@ -123,8 +123,7 @@ pub unsafe extern "C" fn janus_compress_file(
         );
         entry.compression_time_s = Some(report.elapsed_s);
         entry.segments = Some(report.segments);
-        write_log(log, entry);
-        Ok(())
+        write_log(log, entry)
     })
 }
 
@@ -158,8 +157,7 @@ pub unsafe extern "C" fn janus_decompress_file(
             };
         let mut entry = BenchmarkLog::new("decompress", &input, original, compressed);
         entry.decompression_time_s = Some(started.elapsed().as_secs_f64());
-        write_log(log, entry);
-        Ok(())
+        write_log(log, entry)
     })
 }
 

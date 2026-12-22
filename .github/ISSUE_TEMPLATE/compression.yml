@@ -1,0 +1,29 @@
+name: Compression size or performance
+description: Share a reproducible case where Janus is slower or produces a larger archive.
+title: "[Compression] "
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Janus version, operating system and CPU
+    validations:
+      required: true
+  - type: textarea
+    id: corpus
+    attributes:
+      label: Input and preservation requirements
+      description: Describe the file types or paste the output of janus plan assets --summary --json. Omit private paths and project files.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Measurements
+      description: Include commands, threads, versions, input bytes, archive bytes, packing time and restore time. Compare equivalent preservation settings.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How to reproduce
+      description: A small generator or the name of a case in benchmarks/run_archives.py helps.

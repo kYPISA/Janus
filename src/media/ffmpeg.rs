@@ -2,7 +2,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +33,9 @@ pub struct StreamInfo {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub pixel_format: Option<String>,
+    pub color_transfer: Option<String>,
+    pub attached_picture: bool,
+    pub rotated: bool,
     pub frame_rate: Option<f64>,
     pub frames: Option<u64>,
     pub sample_rate: Option<u32>,
@@ -51,9 +54,36 @@ pub struct MediaInfo {
     pub duration_s: Option<f64>,
     pub bit_rate: Option<u64>,
     pub streams: Vec<StreamInfo>,
+    pub chapters: usize,
 }
 
 impl MediaInfo {
+    /// The batch video presets map one image stream and at most one audio track.
+    pub fn conversion_risk(&self) -> Option<&'static str> {
+        let Some(video) = self.video() else {
+            return Some("missing video stream");
+        };
+        if self.streams.len() != 1 + usize::from(self.audio().is_some()) {
+            return Some("extra tracks, subtitles or attachments");
+        }
+        if self.chapters > 0 {
+            return Some("chapter markers");
+        }
+        if video.attached_picture || video.rotated {
+            return Some("cover art or display rotation");
+        }
+        if matches!(
+            video.color_transfer.as_deref(),
+            Some("smpte2084" | "arib-std-b67")
+        ) {
+            return Some("HDR transfer function");
+        }
+        if !matches!(video.pixel_format.as_deref(), Some("yuv420p" | "yuvj420p")) {
+            return Some("pixel format would change to 8-bit YUV 4:2:0");
+        }
+        None
+    }
+
     pub fn video(&self) -> Option<&StreamInfo> {
         self.streams.iter().find(|stream| stream.kind == "video")
     }
@@ -94,23 +124,63 @@ fn quality_to_crf(quality: u8, best: u32, worst: u32) -> u32 {
     worst - (worst - best) * quality / 100
 }
 
+fn ffprobe_path() -> PathBuf {
+    std::env::var_os("JANUS_FFPROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "ffprobe".into())
+}
+
 impl Ffmpeg {
     /// Finds ffmpeg and ffprobe (`JANUS_FFMPEG` / `JANUS_FFPROBE`, else `PATH`).
     pub fn locate() -> Result<Self, MediaError> {
+        Self::locate_with(|probe| {
+            let output = Command::new(probe)
+                .arg("-version")
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|_| MediaError::FfmpegMissing)?;
+            output
+                .status
+                .success()
+                .then_some(())
+                .ok_or(MediaError::FfmpegMissing)
+        })
+        .map(|(tools, ())| tools)
+    }
+
+    /// Probe the first input while FFmpeg lists its encoders. This avoids
+    /// separate version checks on the critical path of a single conversion.
+    pub fn locate_and_probe(path: &Path) -> Result<(Self, MediaInfo), MediaError> {
+        Self::locate_with(|probe| Self::probe_with(probe, path))
+    }
+
+    fn locate_with<T>(
+        check: impl FnOnce(&Path) -> Result<T, MediaError>,
+    ) -> Result<(Self, T), MediaError> {
         let ffmpeg = std::env::var_os("JANUS_FFMPEG")
             .map(PathBuf::from)
             .unwrap_or_else(|| "ffmpeg".into());
-        let ffprobe = std::env::var_os("JANUS_FFPROBE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| "ffprobe".into());
-        let output = Command::new(&ffmpeg)
-            .args(["-hide_banner", "-encoders"])
+        let ffprobe = ffprobe_path();
+        let process = Command::new(&ffmpeg)
+            .arg("-encoders")
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|_| MediaError::FfmpegMissing)?;
+        let checked = check(&ffprobe);
+        // Always reap the child, including when ffprobe rejects the input.
+        let output = process
+            .wait_with_output()
             .map_err(|_| MediaError::FfmpegMissing)?;
         if !output.status.success() {
             return Err(MediaError::FfmpegMissing);
         }
+        let version = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .find(|line| line.starts_with("ffmpeg version"))
+            .unwrap_or_default()
+            .to_string();
         let listing = String::from_utf8_lossy(&output.stdout);
         let encoders = listing
             .lines()
@@ -121,28 +191,15 @@ impl Ffmpeg {
                 (flags.len() == 6 && name != "=").then(|| name.to_string())
             })
             .collect();
-        Command::new(&ffprobe)
-            .arg("-version")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|_| MediaError::FfmpegMissing)?;
-        let version = Command::new(&ffmpeg)
-            .arg("-version")
-            .output()
-            .ok()
-            .and_then(|output| {
-                String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .next()
-                    .map(str::to_string)
-            })
-            .unwrap_or_default();
-        Ok(Self {
-            ffmpeg,
-            ffprobe,
-            encoders,
-            version,
-        })
+        Ok((
+            Self {
+                ffmpeg,
+                ffprobe,
+                encoders,
+                version,
+            },
+            checked?,
+        ))
     }
 
     pub fn version(&self) -> &str {
@@ -155,7 +212,16 @@ impl Ffmpeg {
 
     /// Probes a media file with ffprobe.
     pub fn probe(&self, path: &Path) -> Result<MediaInfo, MediaError> {
-        let output = Command::new(&self.ffprobe)
+        Self::probe_with(&self.ffprobe, path)
+    }
+
+    /// Read metadata with ffprobe only. No encoder lookup is needed.
+    pub fn probe_file(path: &Path) -> Result<MediaInfo, MediaError> {
+        Self::probe_with(&ffprobe_path(), path)
+    }
+
+    fn probe_with(probe: &Path, path: &Path) -> Result<MediaInfo, MediaError> {
+        let output = Command::new(probe)
             .args([
                 "-v",
                 "error",
@@ -163,11 +229,19 @@ impl Ffmpeg {
                 "json",
                 "-show_format",
                 "-show_streams",
+                "-show_chapters",
+                "-i",
             ])
             .arg(path)
             .stdin(Stdio::null())
             .output()
-            .map_err(|error| MediaError::io("run ffprobe", error))?;
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    MediaError::FfmpegMissing
+                } else {
+                    MediaError::io("run ffprobe", error)
+                }
+            })?;
         if !output.status.success() {
             return Err(MediaError::Ffmpeg {
                 status: output.status.to_string(),
@@ -196,6 +270,16 @@ impl Ffmpeg {
                         width: json_u64(&stream["width"]).map(|value| value as u32),
                         height: json_u64(&stream["height"]).map(|value| value as u32),
                         pixel_format: stream["pix_fmt"].as_str().map(str::to_string),
+                        color_transfer: stream["color_transfer"].as_str().map(str::to_string),
+                        attached_picture: json_u64(&stream["disposition"]["attached_pic"])
+                            == Some(1),
+                        rotated: json_f64(&stream["tags"]["rotate"])
+                            .is_some_and(|angle| angle != 0.0)
+                            || stream["side_data_list"].as_array().is_some_and(|list| {
+                                list.iter().any(|side| {
+                                    json_f64(&side["rotation"]).is_some_and(|angle| angle != 0.0)
+                                })
+                            }),
                         frame_rate: stream["avg_frame_rate"].as_str().and_then(parse_rate),
                         frames: json_u64(&stream["nb_frames"]),
                         sample_rate: json_u64(&stream["sample_rate"]).map(|value| value as u32),
@@ -217,6 +301,7 @@ impl Ffmpeg {
             duration_s: json_f64(&format["duration"]),
             bit_rate: json_u64(&format["bit_rate"]),
             streams,
+            chapters: json["chapters"].as_array().map_or(0, Vec::len),
         })
     }
 
@@ -232,6 +317,7 @@ impl Ffmpeg {
             .args([
                 "-hide_banner",
                 "-nostdin",
+                "-xerror",
                 "-y",
                 "-progress",
                 "pipe:1",
@@ -249,14 +335,11 @@ impl Ffmpeg {
             let collector = scope.spawn(move || {
                 let mut tail = VecDeque::new();
                 if let Some(stderr) = stderr {
-                    let mut text = String::new();
-                    let mut reader = BufReader::new(stderr);
-                    let _ignored = reader.read_to_string(&mut text);
-                    for line in text.lines() {
+                    for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
                         if tail.len() == STDERR_TAIL_LINES {
                             tail.pop_front();
                         }
-                        tail.push_back(line.to_string());
+                        tail.push_back(String::from_utf8_lossy(&line).trim_end().to_owned());
                     }
                 }
                 tail.into_iter().collect::<Vec<_>>().join("\n")
@@ -297,6 +380,64 @@ impl Ffmpeg {
         }
         progress(1.0);
         Ok(tail)
+    }
+
+    /// Stage a single-output command alongside its destination. FFmpeg can
+    /// truncate a file before reporting an incompatible codec or container.
+    pub(crate) fn run_to_file(
+        &self,
+        input: &Path,
+        arguments: Vec<OsString>,
+        duration_s: Option<f64>,
+        progress: &(dyn Fn(f64) + Sync),
+        cancel: &AtomicBool,
+    ) -> Result<u64, MediaError> {
+        self.run_to_file_checked(input, arguments, duration_s, progress, cancel, |_| Ok(()))
+            .map(|(bytes, ())| bytes)
+    }
+
+    /// Keep a previous output intact until the caller has checked the encode.
+    pub(crate) fn run_to_file_checked<T>(
+        &self,
+        input: &Path,
+        mut arguments: Vec<OsString>,
+        duration_s: Option<f64>,
+        progress: &(dyn Fn(f64) + Sync),
+        cancel: &AtomicBool,
+        check: impl FnOnce(&Path) -> Result<T, MediaError>,
+    ) -> Result<(u64, T), MediaError> {
+        use crate::archive::fsio::{ensure_distinct, ensure_writable_destination};
+
+        let output = arguments
+            .pop()
+            .map(PathBuf::from)
+            .ok_or_else(|| MediaError::Unsupported("missing ffmpeg output".into()))?;
+        ensure_distinct(input, &output)?;
+        ensure_writable_destination(&output)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(MediaError::Cancelled);
+        }
+        let temporary = crate::media::temporary_for(&output)?;
+        arguments.push(temporary.as_os_str().to_owned());
+        self.run(&arguments, duration_s, progress, cancel)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(MediaError::Cancelled);
+        }
+        let size = std::fs::metadata(&temporary)
+            .map_err(|error| MediaError::io("stat ffmpeg output", error))?
+            .len();
+        if size == 0 {
+            return Err(MediaError::Corrupt("ffmpeg produced an empty file".into()));
+        }
+        let checked = check(&temporary)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(MediaError::Cancelled);
+        }
+        ensure_writable_destination(&output)?;
+        temporary
+            .persist(&output)
+            .map_err(|error| MediaError::io(format!("write {}", output.display()), error.error))?;
+        Ok((size, checked))
     }
 
     /// Encodes a still image to AVIF or JPEG XL.
@@ -378,16 +519,30 @@ impl Ffmpeg {
             }
         }
         arguments.push(output.into());
-        self.run(&arguments, None, &|_| {}, &AtomicBool::new(false))
+        self.run_to_file(input, arguments, None, &|_| {}, &AtomicBool::new(false))
             .map(|_| ())
     }
 
-    /// Measures PSNR and SSIM of `distorted` against `reference` (all frames, passthrough timing).
+    /// Measures PSNR and SSIM by matching decoded frames in order.
     pub fn measure_video(
         &self,
         reference: &Path,
         distorted: &Path,
     ) -> Result<VideoQuality, MediaError> {
+        self.measure_video_scaled(reference, distorted, None)
+    }
+
+    pub(crate) fn measure_video_scaled(
+        &self,
+        reference: &Path,
+        distorted: &Path,
+        scale: Option<&str>,
+    ) -> Result<VideoQuality, MediaError> {
+        let scale = scale.map(|filter| format!("{filter},")).unwrap_or_default();
+        let filters = format!(
+            "[0:v:0]settb=1/25,setpts=N[d];[1:v:0]{scale}settb=1/25,setpts=N[r];\
+             [d]split[d1][d2];[r]split[r1][r2];[d1][r1]psnr;[d2][r2]ssim"
+        );
         let arguments: Vec<OsString> = vec![
             "-v".into(),
             "info".into(),
@@ -396,13 +551,14 @@ impl Ffmpeg {
             "-i".into(),
             reference.into(),
             "-lavfi".into(),
-            "[0:v:0]settb=1/25,setpts=N[d];[1:v:0]settb=1/25,setpts=N[r];[d]split[d1][d2];[r]split[r1][r2];[d1][r1]psnr;[d2][r2]ssim".into(),
+            filters.into(),
+            "-an".into(),
             "-f".into(),
             "null".into(),
             "-".into(),
         ];
         let output = Command::new(&self.ffmpeg)
-            .args(["-hide_banner", "-nostdin"])
+            .args(["-hide_banner", "-nostdin", "-xerror", "-nostats"])
             .args(&arguments)
             .stdin(Stdio::null())
             .output()
@@ -433,10 +589,20 @@ impl Ffmpeg {
             })
             .next_back();
         match (psnr, ssim) {
-            (Some(psnr_db), Some(ssim)) => Ok(VideoQuality { psnr_db, ssim }),
+            (Some(psnr_db), Some(ssim)) if output.status.success() => {
+                Ok(VideoQuality { psnr_db, ssim })
+            }
             _ => Err(MediaError::Ffmpeg {
                 status: output.status.to_string(),
-                stderr: text.lines().rev().take(10).collect::<Vec<_>>().join("\n"),
+                stderr: text
+                    .lines()
+                    .rev()
+                    .take(20)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n"),
             }),
         }
     }
@@ -445,6 +611,33 @@ impl Ffmpeg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_simple_sdr_streams_are_batch_candidates() {
+        let mut info = MediaInfo {
+            streams: vec![StreamInfo {
+                kind: "video".into(),
+                pixel_format: Some("yuv420p".into()),
+                ..StreamInfo::default()
+            }],
+            ..MediaInfo::default()
+        };
+        assert_eq!(info.conversion_risk(), None);
+        info.chapters = 1;
+        assert!(info.conversion_risk().is_some());
+        info.chapters = 0;
+        info.streams[0].color_transfer = Some("smpte2084".into());
+        assert!(info.conversion_risk().is_some());
+        info.streams[0].color_transfer = None;
+        info.streams[0].rotated = true;
+        assert!(info.conversion_risk().is_some());
+        info.streams[0].rotated = false;
+        info.streams.push(StreamInfo {
+            kind: "subtitle".into(),
+            ..StreamInfo::default()
+        });
+        assert!(info.conversion_risk().is_some());
+    }
 
     #[test]
     fn rates_and_crf_mapping() {

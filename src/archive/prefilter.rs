@@ -1,4 +1,6 @@
-use crate::archive::analysis::shannon_entropy;
+use std::borrow::Cow;
+
+use crate::archive::analysis::{histogram_entropy, shannon_entropy};
 use crate::archive::format::{Prefilter, MAX_SEGMENT_SIZE};
 use crate::archive::ArchiveError;
 
@@ -6,10 +8,13 @@ const PREFILTER_SAMPLE_SIZE: usize = 256 * 1024;
 
 /// Run-length encodes `source` as `(count, byte)` pairs.
 ///
-/// Returns an exact copy of the input when the encoding would not be smaller,
-/// mirroring the original engine's early bail-out.
+/// Returns a copy of the input when the encoding would not be smaller.
 pub fn apply_rle(source: &[u8]) -> Vec<u8> {
-    let mut encoded = Vec::with_capacity(source.len());
+    smaller_rle(source).unwrap_or_else(|| source.to_vec())
+}
+
+fn smaller_rle(source: &[u8]) -> Option<Vec<u8>> {
+    let mut encoded = Vec::with_capacity(source.len().min(PREFILTER_SAMPLE_SIZE));
     let mut index = 0;
     while index < source.len() {
         let value = source[index];
@@ -21,30 +26,28 @@ pub fn apply_rle(source: &[u8]) -> Vec<u8> {
         encoded.push(count);
         encoded.push(value);
         if encoded.len() >= source.len() {
-            return source.to_vec();
+            return None;
         }
         index += 1;
     }
-    if encoded.len() >= source.len() {
-        return source.to_vec();
-    }
-    encoded
+    (encoded.len() < source.len()).then_some(encoded)
 }
 
 /// Reverses [`apply_rle`], validating that the expansion matches `expected_size`.
 pub fn undo_rle(source: &[u8], expected_size: usize) -> Result<Vec<u8>, ArchiveError> {
-    if source.len() % 2 != 0 || expected_size > MAX_SEGMENT_SIZE {
+    let (pairs, remainder) = source.as_chunks::<2>();
+    if !remainder.is_empty() || expected_size > MAX_SEGMENT_SIZE {
         return Err(ArchiveError::CorruptPrefilter("invalid RLE length"));
     }
     let mut decoded = Vec::with_capacity(expected_size);
-    for pair in source.chunks_exact(2) {
-        let count = pair[0] as usize;
+    for &[count, byte] in pairs {
+        let count = usize::from(count);
         if count == 0 || count > expected_size - decoded.len() {
             return Err(ArchiveError::CorruptPrefilter(
                 "RLE expansion exceeds declared size",
             ));
         }
-        decoded.resize(decoded.len() + count, pair[1]);
+        decoded.resize(decoded.len() + count, byte);
     }
     if decoded.len() != expected_size {
         return Err(ArchiveError::CorruptPrefilter("RLE size mismatch"));
@@ -56,12 +59,8 @@ pub fn undo_rle(source: &[u8], expected_size: usize) -> Result<Vec<u8>, ArchiveE
 pub fn apply_delta(source: &[u8]) -> Vec<u8> {
     let mut encoded = Vec::with_capacity(source.len());
     let mut previous = 0u8;
-    for (index, &byte) in source.iter().enumerate() {
-        encoded.push(if index == 0 {
-            byte
-        } else {
-            byte.wrapping_sub(previous)
-        });
+    for &byte in source {
+        encoded.push(byte.wrapping_sub(previous));
         previous = byte;
     }
     encoded
@@ -71,34 +70,65 @@ pub fn apply_delta(source: &[u8]) -> Vec<u8> {
 pub fn undo_delta(source: &[u8]) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(source.len());
     let mut accumulator = 0u8;
-    for (index, &byte) in source.iter().enumerate() {
-        accumulator = if index == 0 {
-            byte
-        } else {
-            accumulator.wrapping_add(byte)
-        };
+    for &byte in source {
+        accumulator = accumulator.wrapping_add(byte);
         decoded.push(accumulator);
     }
     decoded
 }
 
-/// Chooses RLE, Delta or no prefilter from a 256 KiB sample, exactly as Janus 0.2 did.
+/// Chooses RLE, Delta or no prefilter from the first 256 KiB.
 pub fn select_prefilter(input: &[u8]) -> (Prefilter, Vec<u8>) {
-    let sample = &input[..input.len().min(PREFILTER_SAMPLE_SIZE)];
-    let original_entropy = shannon_entropy(sample);
-    let rle_sample = apply_rle(sample);
-    let delta_entropy = shannon_entropy(&apply_delta(sample));
+    let (filter, bytes) = prefilter(input);
+    (filter, bytes.into_owned())
+}
 
-    if (rle_sample.len() as f64) < sample.len() as f64 * 0.85 {
-        let encoded = apply_rle(input);
-        if encoded.len() < input.len() {
-            return (Prefilter::Rle, encoded);
+pub(crate) fn prefilter(input: &[u8]) -> (Prefilter, Cow<'_, [u8]>) {
+    let sample = &input[..input.len().min(PREFILTER_SAMPLE_SIZE)];
+    if let Some(encoded) = smaller_rle(sample) {
+        if (encoded.len() as f64) < sample.len() as f64 * 0.85 {
+            if sample.len() == input.len() {
+                return (Prefilter::Rle, Cow::Owned(encoded));
+            }
+            if let Some(full) = smaller_rle(input) {
+                return (Prefilter::Rle, Cow::Owned(full));
+            }
         }
     }
-    if delta_entropy < original_entropy - 0.25 {
-        return (Prefilter::Delta, apply_delta(input));
+    let mut delta = [0usize; 256];
+    let mut previous = 0u8;
+    for &byte in sample {
+        delta[byte.wrapping_sub(previous) as usize] += 1;
+        previous = byte;
     }
-    (Prefilter::None, input.to_vec())
+    if histogram_entropy(&delta, sample.len()) < shannon_entropy(sample) - 0.25 {
+        return (Prefilter::Delta, Cow::Owned(apply_delta(input)));
+    }
+    (Prefilter::None, Cow::Borrowed(input))
+}
+
+/// A mixed bundle can start with one long run and end in compressed media.
+/// Sample all thirds before committing to a transform for the fast profile.
+pub(crate) fn fast_prefilter(input: &[u8]) -> (Prefilter, Cow<'_, [u8]>) {
+    const WINDOW: usize = 16 * 1024;
+    if input.len() <= WINDOW * 3 {
+        return prefilter(input);
+    }
+    let last = input.len() - WINDOW;
+    let mut sample = Vec::with_capacity(WINDOW * 3);
+    for start in [0, last / 2, last] {
+        sample.extend_from_slice(&input[start..start + WINDOW]);
+    }
+    match prefilter(&sample).0 {
+        Prefilter::Rle => {
+            if let Some(full) = smaller_rle(input) {
+                return (Prefilter::Rle, Cow::Owned(full));
+            }
+        }
+        Prefilter::Delta => return (Prefilter::Delta, Cow::Owned(apply_delta(input))),
+        _ => {}
+    }
+    (Prefilter::None, Cow::Borrowed(input))
 }
 
 #[cfg(test)]
@@ -132,6 +162,8 @@ mod tests {
         let data: Vec<u8> = (0..1000u32).map(|value| (value * 7 % 251) as u8).collect();
         assert_eq!(undo_delta(&apply_delta(&data)), data);
         assert!(apply_delta(&[]).is_empty());
+        assert_eq!(apply_delta(&[254, 0, 255]), [254, 2, 255]);
+        assert_eq!(undo_delta(&[254, 2, 255]), [254, 0, 255]);
     }
 
     #[test]

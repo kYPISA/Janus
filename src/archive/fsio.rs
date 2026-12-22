@@ -114,6 +114,73 @@ pub fn ensure_distinct(input: &Path, output: &Path) -> Result<(), ArchiveError> 
             return Err(ArchiveError::SamePath);
         }
     }
+    // Both names can be new (e.g. the archive and its log). Compare their
+    // parents as well, so "out.jan" and "./out.jan" cannot overwrite each other.
+    if let (Some(a), Some(b)) = (input.file_name(), output.file_name()) {
+        let parent = |p: &Path| {
+            fs::canonicalize(
+                p.parent()
+                    .filter(|v| !v.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+            )
+        };
+        let same_name = a == b
+            || (cfg!(windows)
+                && a.to_string_lossy()
+                    .eq_ignore_ascii_case(&b.to_string_lossy()));
+        if same_name {
+            if let (Ok(left), Ok(right)) = (parent(input), parent(output)) {
+                if left == right {
+                    return Err(ArchiveError::SamePath);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Side outputs such as reports and automatic batch bundles must not
+/// replace any of the source files, even when written inside the tree.
+pub fn ensure_auxiliary_destination(input: &Path, destination: &Path) -> Result<(), ArchiveError> {
+    ensure_distinct(input, destination)?;
+    ensure_writable_destination(destination)?;
+    if input.is_dir() && destination.exists() {
+        let root =
+            fs::canonicalize(input).context(|| format!("cannot resolve {}", input.display()))?;
+        let file = fs::canonicalize(destination)
+            .context(|| format!("cannot resolve {}", destination.display()))?;
+        if file.starts_with(root) {
+            return Err(ArchiveError::InvalidArgument(format!(
+                "{} would overwrite a file in the input directory",
+                destination.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A report must not replace a source file when operating on a directory.
+pub fn ensure_report_path(input: &Path, output: &Path, report: &Path) -> Result<(), ArchiveError> {
+    ensure_auxiliary_destination(input, report)?;
+    ensure_distinct(output, report)?;
+    let parent = report
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = fs::canonicalize(parent)
+        .context(|| format!("cannot resolve report directory {}", parent.display()))?;
+    if !parent.is_dir() {
+        return Err(ArchiveError::InvalidDestination(report.to_path_buf()));
+    }
+    if output.is_dir() {
+        let root =
+            fs::canonicalize(output).context(|| format!("cannot resolve {}", output.display()))?;
+        if parent.starts_with(root) {
+            return Err(ArchiveError::InvalidArgument(
+                "choose a report path outside the output directory".into(),
+            ));
+        }
+    }
     Ok(())
 }
 

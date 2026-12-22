@@ -1,7 +1,4 @@
-/// Pluggable statistics backend used by the segment pipeline.
-///
-/// Janus 0.2 shipped a CPU implementation and a GPU stub that reports itself
-/// and falls back to the CPU path; both are preserved here.
+/// Statistics used to choose a compression strategy for each segment.
 pub trait AnalysisEngine: Send + Sync {
     /// Order-0 Shannon entropy in bits per byte.
     fn entropy(&self, data: &[u8]) -> f64;
@@ -24,7 +21,7 @@ impl AnalysisEngine for CpuAnalysis {
     }
 }
 
-/// Placeholder for a future GPU histogram kernel; always delegates to the CPU.
+/// Compatibility stub. The histogram is computed on the CPU.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GpuAnalysisStub;
 
@@ -47,7 +44,11 @@ pub fn shannon_entropy(data: &[u8]) -> f64 {
     for &byte in data {
         histogram[byte as usize] += 1;
     }
-    let inverse_size = 1.0 / data.len() as f64;
+    histogram_entropy(&histogram, data.len())
+}
+
+pub(crate) fn histogram_entropy(histogram: &[usize; 256], size: usize) -> f64 {
+    let inverse_size = 1.0 / size.max(1) as f64;
     histogram
         .iter()
         .filter(|&&count| count > 0)

@@ -5,16 +5,20 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use clap::{Parser, Subcommand};
-use janus::archive::fsio::ensure_distinct;
-use janus::media::audio::{flac_to_wav, transcode_audio, wav_to_flac, AudioCodec, AudioSettings};
+use clap::{CommandFactory, Parser, Subcommand};
+use janus::archive::fsio::{
+    ensure_auxiliary_destination, ensure_distinct, ensure_report_path, ensure_writable_destination,
+};
+use janus::media::audio::{
+    flac_to_wav, transcode_probed as transcode_audio, wav_to_flac, AudioCodec, AudioSettings,
+};
 use janus::media::batch::{process_directory, BatchEvent, BatchOptions};
 use janus::media::ffmpeg::Ffmpeg;
-use janus::media::image::{decode_image, transcode_image_file, ImageTarget};
+use janus::media::image::{decode_image, encode_image, ImageTarget};
 use janus::media::pack::{pack_media_directory, MediaPackOptions};
 use janus::media::profile::MediaProfile;
 use janus::media::quality::compare;
-use janus::media::video::{transcode_video, Speed, VideoCodec, VideoSettings};
+use janus::media::video::{transcode_with_metrics, Speed, VideoCodec, VideoSettings};
 use janus::media::{classify, extension_of, MediaError};
 use janus::{
     archive_mode, compress_file, decompress_file, format_bytes, inspect_archive, list_bundle,
@@ -111,20 +115,19 @@ fn print_summary(title: &str, output: &Path, lines: &[(&str, String)], bytes: u6
     println!("{TAG} Speed: {:.2} MB/s", speed(bytes, seconds));
 }
 
-fn write_log(path: Option<&Path>, log: BenchmarkLog) {
+fn write_log(path: Option<&Path>, log: BenchmarkLog, quiet: bool) -> Result<(), ArchiveError> {
     if let Some(path) = path {
-        match log.write_to(path) {
-            Ok(()) => println!("{TAG} Log: {}", path.display()),
-            Err(_) => println!("{TAG} Warning: Could not write log file {}", path.display()),
+        log.write_to(path)?;
+        if !quiet {
+            println!("{TAG} Log: {}", path.display());
         }
     }
+    Ok(())
 }
 
-fn check_log(log: Option<&Path>, paths: &[&Path]) -> Result<(), ArchiveError> {
+fn check_log(log: Option<&Path>, input: &Path, output: &Path) -> Result<(), ArchiveError> {
     if let Some(log) = log {
-        for path in paths {
-            ensure_distinct(path, log)?;
-        }
+        ensure_report_path(input, output, log)?;
     }
     Ok(())
 }
@@ -148,18 +151,13 @@ fn run_compress(
     log: Option<&Path>,
     quiet: bool,
 ) -> Result<(), ArchiveError> {
-    check_log(log, &[input, output])?;
+    check_log(log, input, output)?;
     let progress = ConsoleProgress::new("Compressing", quiet);
     let (report, extra) = if input.is_dir() {
         let packed = pack_directory(input, output, options, &progress);
         progress.clear();
         let packed = packed?;
-        for skipped in &packed.skipped {
-            println!(
-                "{TAG} Warning: skipped non-regular file {}",
-                skipped.display()
-            );
-        }
+        warn_skipped(&packed.skipped);
         let extra = vec![
             ("Files", packed.files.to_string()),
             ("Directories", packed.directories.to_string()),
@@ -173,15 +171,16 @@ fn run_compress(
     let mut lines = extra;
     lines.push(("Original", format_bytes(report.original_size)));
     lines.push(("Compressed", format_bytes(report.compressed_size)));
-    print_summary(
-        "Compression finished.",
-        output,
-        &lines,
-        report.original_size,
-        report.elapsed_s,
-    );
-    write_log(log, compression_log(input, report));
-    Ok(())
+    if !quiet {
+        print_summary(
+            "Compression finished.",
+            output,
+            &lines,
+            report.original_size,
+            report.elapsed_s,
+        );
+    }
+    write_log(log, compression_log(input, report), quiet)
 }
 
 fn run_decompress(
@@ -192,7 +191,7 @@ fn run_decompress(
     quiet: bool,
     require_bundle: bool,
 ) -> Result<(), ArchiveError> {
-    check_log(log, &[input, output])?;
+    check_log(log, input, output)?;
     let started = Instant::now();
     let progress = ConsoleProgress::new("Decompressing", quiet);
     let mode = archive_mode(input)?;
@@ -223,11 +222,12 @@ fn run_decompress(
     let elapsed = started.elapsed().as_secs_f64();
     let mut lines = extra;
     lines.push(("Size", format_bytes(original)));
-    print_summary("Decompression finished.", output, &lines, original, elapsed);
+    if !quiet {
+        print_summary("Decompression finished.", output, &lines, original, elapsed);
+    }
     let mut entry = BenchmarkLog::new("decompress", input, original, compressed);
     entry.decompression_time_s = Some(elapsed);
-    write_log(log, entry);
-    Ok(())
+    write_log(log, entry, quiet)
 }
 
 fn run_raw(
@@ -237,7 +237,7 @@ fn run_raw(
     output: &Path,
     log: Option<&Path>,
 ) -> Result<(), ArchiveError> {
-    check_log(log, &[input, output])?;
+    check_log(log, input, output)?;
     let started = Instant::now();
     let name = match codec {
         RawCodec::Brotli => "Brotli",
@@ -278,25 +278,13 @@ fn run_raw(
         let mut entry =
             BenchmarkLog::new(mode, input, report.original_size, report.compressed_size);
         entry.compression_time_s = Some(elapsed);
-        write_log(log, entry);
+        write_log(log, entry, false)?;
     }
     Ok(())
 }
 
 fn usage() {
-    println!("Janus Engine v{}", janus::VERSION);
-    println!("Usage:");
-    println!("  Compress:   janus -c <file_or_directory> [output_path] [--log <log.json>] [--threads N] [--trial]");
-    println!("  Decompress: janus -d <input_path> [output_path] [--log <log.json>] [--threads N]");
-    println!("  Options:    --threads N  (1..16 workers, default: up to 2)");
-    println!("              --trial      try both Brotli and LZMA per segment, keep the smaller");
-    println!("  Directories: janus pack <dir> [-o out.jan] | janus unpack <archive> [-o dir]");
-    println!("               janus list <archive> | janus inspect <archive> [--json]");
-    println!("  Debug / benchmark (hidden):");
-    println!("    janus --raw-brotli <input_path> <output_path> [--log <log.json>]");
-    println!("    janus --raw-brotli -d <input_path> <output_path>");
-    println!("    janus --raw-lzma <input_path> <output_path> [--log <log.json>]");
-    println!("    janus --raw-lzma -d <input_path> <output_path>");
+    let _ = Cli::command().print_help();
 }
 
 fn parse_threads(value: &str) -> Result<usize, String> {
@@ -315,12 +303,50 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(text)
 }
 
+fn default_archive_target(input: &Path, mode: ContainerMode) -> Result<PathBuf, ArchiveError> {
+    let path = input.components().as_path();
+    let resolved;
+    let base = if path.file_name().is_none() {
+        resolved = std::fs::canonicalize(path).map_err(|error| {
+            ArchiveError::InvalidArgument(format!("cannot resolve {}: {error}", input.display()))
+        })?;
+        if resolved.file_name().is_none() {
+            return Err(ArchiveError::InvalidArgument(
+                "specify an archive name for a filesystem root".into(),
+            ));
+        }
+        &resolved
+    } else {
+        path
+    };
+    let archive = with_suffix(base, ".jan");
+    ensure_writable_destination(&archive)?;
+    if archive.exists() && archive_mode(&archive).ok() != Some(mode) {
+        return Err(ArchiveError::InvalidArgument(format!(
+            "automatic output {} would replace an unrelated file. Specify a different destination",
+            archive.display()
+        )));
+    }
+    Ok(archive)
+}
+
+fn selection(fast: bool, trial: bool) -> EngineSelection {
+    if fast {
+        EngineSelection::Fast
+    } else if trial {
+        EngineSelection::Trial
+    } else {
+        EngineSelection::Heuristic
+    }
+}
+
 fn legacy_main(arguments: &[OsString]) -> Result<bool, String> {
     let mode = arguments[1].to_string_lossy().to_string();
     let mut raw_decompress = false;
     let mut log = None;
     let mut threads = 0usize;
     let mut trial = false;
+    let mut fast = false;
     let mut quiet = false;
     let mut positional = Vec::new();
     let mut index = 2;
@@ -332,9 +358,11 @@ fn legacy_main(arguments: &[OsString]) -> Result<bool, String> {
         } else if argument == "--threads" && index + 1 < arguments.len() {
             index += 1;
             threads = parse_threads(&arguments[index].to_string_lossy())?;
-        } else if argument == "--trial" {
+        } else if argument == "--trial" && mode == "-c" {
             trial = true;
-        } else if argument == "--quiet" {
+        } else if argument == "--fast" && mode == "-c" {
+            fast = true;
+        } else if argument == "--quiet" || argument == "-q" {
             quiet = true;
         } else if argument == "-d" && (mode == "--raw-brotli" || mode == "--raw-lzma") {
             raw_decompress = true;
@@ -351,30 +379,36 @@ fn legacy_main(arguments: &[OsString]) -> Result<bool, String> {
         println!("Missing input path.");
         return Ok(false);
     }
+    if trial && fast {
+        return Err("--fast and --trial cannot be combined".into());
+    }
     let input = positional[0].clone();
     let log = log.as_deref();
     let report = |result: Result<(), ArchiveError>| match result {
         Ok(()) => true,
         Err(error) => {
-            println!("{TAG} Error: {error}");
+            eprintln!("{TAG} Error: {error}");
             false
         }
     };
     let options = CompressOptions {
         threads,
-        selection: if trial {
-            EngineSelection::Trial
-        } else {
-            EngineSelection::Heuristic
-        },
+        selection: selection(fast, trial),
         ..CompressOptions::default()
     };
     Ok(match mode.as_str() {
         "-c" => {
-            let output = positional
-                .get(1)
-                .cloned()
-                .unwrap_or_else(|| with_suffix(&input, ".jan"));
+            let output = match positional.get(1) {
+                Some(output) => output.clone(),
+                None => {
+                    let kind = if input.is_dir() {
+                        ContainerMode::DirectoryBundle
+                    } else {
+                        ContainerMode::SingleFile
+                    };
+                    default_archive_target(&input, kind).map_err(|error| error.to_string())?
+                }
+            };
             report(run_compress(&input, &output, &options, log, quiet))
         }
         "-d" => {
@@ -407,7 +441,8 @@ fn legacy_main(arguments: &[OsString]) -> Result<bool, String> {
 #[command(
     name = "janus",
     version,
-    about = "Janus Engine: adaptive Brotli/LZMA compressor with directory bundles"
+    about = "Archive files and folders, with optional image, audio and video compression",
+    after_help = "Single files and folders:\n  janus -c <input> [output.jan] [--threads N] [--fast|--trial] [--log FILE] [-q|--quiet]\n  janus -d <archive> [output] [--threads N] [--log FILE] [-q|--quiet]\n\nPlain pack preserves file bytes. Media profiles may change metadata or quality."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -416,6 +451,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Preview how a folder will be packed. Reads metadata without writing an archive.
+    Plan {
+        directory: PathBuf,
+        /// Preview lossless, balanced or small. Omit for byte-exact packing.
+        #[arg(long, value_parser = parse_profile)]
+        media: Option<MediaProfile>,
+        /// Show aggregate counts only, without names or paths.
+        #[arg(long)]
+        summary: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Pack a directory into one .jan file.
     Pack {
         directory: PathBuf,
@@ -423,13 +470,18 @@ enum Command {
         output: Option<PathBuf>,
         #[arg(long, value_parser = parse_threads)]
         threads: Option<usize>,
+        /// Compare filters, Brotli settings and LZMA. Slower, aimed at smaller archives.
         #[arg(long)]
         trial: bool,
+        /// Use a faster archive encoder. Does not select a lossy media profile.
+        #[arg(long, conflicts_with = "trial")]
+        fast: bool,
         #[arg(long)]
         log: Option<PathBuf>,
         #[arg(short, long)]
         quiet: bool,
-        /// Media-aware packing: lossless (pixel/sample exact), balanced or small.
+        /// lossless may rewrite image metadata. balanced and small may change formats and quality.
+        /// Omit this option to preserve every regular file byte-for-byte.
         #[arg(long, value_parser = parse_profile)]
         media: Option<MediaProfile>,
     },
@@ -443,11 +495,24 @@ enum Command {
         #[arg(short, long)]
         quiet: bool,
     },
-    /// List the files stored in a directory bundle.
+    /// Read the directory manifest. Use verify to check every segment.
     List {
         archive: PathBuf,
         #[arg(long)]
         json: bool,
+    },
+    /// Check every segment and restore encoded entries in memory, without writing files.
+    Verify {
+        archive: PathBuf,
+        /// Also compare with a source file or directory, including empty directories.
+        #[arg(long, value_name = "SOURCE")]
+        against: Option<PathBuf>,
+        #[arg(long, value_parser = parse_threads)]
+        threads: Option<usize>,
+        #[arg(long)]
+        json: bool,
+        #[arg(short, long, conflicts_with = "json")]
+        quiet: bool,
     },
     /// Show the container header and segment table.
     Inspect {
@@ -495,14 +560,15 @@ enum MediaCommand {
         crf: Option<u32>,
         #[arg(long, default_value = "medium", value_parser = parse_speed)]
         speed: Speed,
-        #[arg(long)]
+        /// Downscale only. A reduced height is rounded down to an even value.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(2..))]
         max_height: Option<u32>,
-        /// Always re-encode audio to Opus/AAC instead of copying it.
+        /// Always re-encode audio to Opus instead of copying it.
         #[arg(long)]
         reencode_audio: bool,
-        #[arg(long, default_value_t = 128)]
+        #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..))]
         audio_kbps: u32,
-        /// Measure PSNR / SSIM against the input afterwards (slow).
+        /// Measure PSNR / SSIM against the source at the output resolution.
         #[arg(long)]
         measure: bool,
         #[arg(long)]
@@ -515,7 +581,7 @@ enum MediaCommand {
         output: PathBuf,
         #[arg(long, default_value = "flac", value_parser = parse_audio_codec)]
         codec: AudioCodec,
-        #[arg(long, default_value_t = 128)]
+        #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..))]
         kbps: u32,
         #[arg(long)]
         json: bool,
@@ -531,7 +597,7 @@ enum MediaCommand {
         /// Keep encodes even when they are not at least 5 % smaller.
         #[arg(long)]
         keep_larger: bool,
-        /// Write the JSON report to this file.
+        /// Write the JSON report outside the output directory.
         #[arg(long)]
         report: Option<PathBuf>,
         /// Also pack the output folder into OUTPUT.jan.
@@ -612,20 +678,103 @@ fn to_json<T: serde::Serialize>(value: &T) -> Result<String, ArchiveError> {
         .map_err(|error| ArchiveError::InvalidArgument(error.to_string()))
 }
 
-fn modern_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    match cli.command {
-        Command::Media(command) => Ok(media_main(command)?),
-        command => Ok(archive_main(command)?),
+fn run_plan(
+    directory: &Path,
+    media: Option<MediaProfile>,
+    summary: bool,
+    json: bool,
+) -> Result<(), ArchiveError> {
+    use janus::media::plan::{plan_directory, Preservation};
+    let plan = plan_directory(directory, media).map_err(archive_error)?;
+    let stats = &plan.summary;
+    if json {
+        let output = if summary {
+            to_json(stats)?
+        } else {
+            to_json(&plan)?
+        };
+        println!("{output}");
+        return Ok(());
+    }
+    let profile = media.map_or("byte-exact", MediaProfile::name);
+    println!(
+        "Pack preview ({profile})  {} files, {} directories, {} input",
+        stats.files,
+        stats.directories,
+        format_bytes(stats.source_bytes)
+    );
+    if stats.plain_stream_bytes > stats.stream_limit_bytes {
+        println!("Warning: files plus manifest exceed the 8 GiB stream limit for plain pack. Split the folder into smaller bundles.");
+    }
+    if !summary {
+        for item in &plan.items {
+            let target = item
+                .target_extension
+                .map_or_else(String::new, |ext| format!(" -> .{ext}"));
+            println!(
+                "  {:<7} {:>12}  {}{}  ({})",
+                item.preservation.name(),
+                format_bytes(item.size),
+                item.path,
+                target,
+                item.action
+            );
+        }
+        warn_skipped(&plan.skipped);
+    }
+    for (mode, group) in &stats.groups {
+        println!(
+            "{:<8} {:>5} files   {:>12}",
+            mode.name(),
+            group.files,
+            format_bytes(group.bytes)
+        );
+    }
+    if let Some(available) = stats.ffmpeg_available {
+        println!(
+            "FFmpeg and ffprobe: {}",
+            if available {
+                "available"
+            } else {
+                "unavailable"
+            }
+        );
+    }
+    if stats.unresolved != 0 || stats.skipped_count != 0 {
+        println!(
+            "{} unresolved media candidates, {} skipped entries",
+            stats.unresolved, stats.skipped_count
+        );
+    }
+    if stats.groups.keys().any(|mode| *mode != Preservation::Bytes) {
+        println!("Candidates may fall back to original bytes. Use plain 'janus pack' for byte-exact files.");
+    }
+    println!("No files written. Output size depends on the actual encode.");
+    Ok(())
+}
+
+fn archive_error(error: MediaError) -> ArchiveError {
+    match error {
+        MediaError::Archive(error) => error,
+        MediaError::Cancelled => ArchiveError::Cancelled,
+        other => ArchiveError::InvalidArgument(other.to_string()),
     }
 }
 
-fn archive_main(command: Command) -> Result<(), ArchiveError> {
+fn run_command(command: Command) -> Result<(), Box<dyn std::error::Error>> {
     match command {
+        Command::Plan {
+            directory,
+            media,
+            summary,
+            json,
+        } => run_plan(&directory, media, summary, json)?,
         Command::Pack {
             directory,
             output,
             threads,
             trial,
+            fast,
             log,
             quiet,
             media,
@@ -634,23 +783,23 @@ fn archive_main(command: Command) -> Result<(), ArchiveError> {
                 return Err(ArchiveError::InvalidArgument(format!(
                     "{} is not a directory",
                     directory.display()
-                )));
+                ))
+                .into());
             }
-            let trimmed = directory.components().as_path().to_path_buf();
-            let output = output.unwrap_or_else(|| with_suffix(&trimmed, ".jan"));
+            let output = match output {
+                Some(path) => path,
+                None => default_archive_target(&directory, ContainerMode::DirectoryBundle)?,
+            };
             let options = CompressOptions {
                 threads: threads.unwrap_or(0),
-                selection: if trial {
-                    EngineSelection::Trial
-                } else {
-                    EngineSelection::Heuristic
-                },
+                selection: selection(fast, trial),
                 ..CompressOptions::default()
             };
             if let Some(profile) = media {
-                return run_media_pack(&directory, &output, profile, options, quiet);
+                run_media_pack(&directory, &output, profile, options, log.as_deref(), quiet)?;
+            } else {
+                run_compress(&directory, &output, &options, log.as_deref(), quiet)?;
             }
-            run_compress(&directory, &output, &options, log.as_deref(), quiet)
         }
         Command::Unpack {
             archive,
@@ -659,7 +808,7 @@ fn archive_main(command: Command) -> Result<(), ArchiveError> {
             quiet,
         } => {
             let output = output.unwrap_or_else(|| default_unpack_target(&archive));
-            run_decompress(&archive, &output, threads.unwrap_or(0), None, quiet, true)
+            run_decompress(&archive, &output, threads.unwrap_or(0), None, quiet, true)?;
         }
         Command::List { archive, json } => {
             let manifest = list_bundle(&archive)?;
@@ -688,9 +837,55 @@ fn archive_main(command: Command) -> Result<(), ArchiveError> {
                     format_bytes(manifest.restored_size())
                 );
             }
-            Ok(())
         }
-        Command::Media(_) => Err(ArchiveError::InvalidArgument("media command".into())),
+        Command::Media(command) => media_main(command)?,
+        Command::Verify {
+            archive,
+            against,
+            threads,
+            json,
+            quiet,
+        } => {
+            let threads = threads.unwrap_or(0);
+            let result = match against {
+                Some(source) => {
+                    janus::verify_against(&archive, &source, threads, &janus::NoProgress)
+                }
+                None => janus::verify_archive(&archive, threads, &janus::NoProgress),
+            };
+            if json {
+                match &result {
+                    Ok(report) => println!("{}", to_json(report)?),
+                    Err(error) => println!(
+                        "{}",
+                        serde_json::json!({"ok":false, "error":error.to_string()})
+                    ),
+                }
+            }
+            let report = result?;
+            if !json && !quiet {
+                println!(
+                    "OK  {}  ({} file{}, {} encoded, {} segment{}, {} restored)",
+                    archive.display(),
+                    report.files,
+                    if report.files == 1 { "" } else { "s" },
+                    report.encoded_files,
+                    report.archive.segment_count,
+                    if report.archive.segment_count == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                    format_bytes(report.restored_bytes)
+                );
+                if let Some(comparison) = report.comparison {
+                    println!(
+                        "Source matches: {} byte-exact, {} pixel-exact, {} skipped links or special files",
+                        comparison.byte_exact_files, comparison.pixel_exact_files, comparison.skipped_entries
+                    );
+                }
+            }
+        }
         Command::Inspect { archive, json } => {
             let info = inspect_archive(&archive)?;
             if json {
@@ -718,9 +913,9 @@ fn archive_main(command: Command) -> Result<(), ArchiveError> {
                     );
                 }
             }
-            Ok(())
         }
     }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -735,8 +930,8 @@ fn main() -> ExitCode {
         }
         Some("-c" | "-d" | "--raw-brotli" | "--raw-lzma") => {
             if arguments.len() < 3 {
-                usage();
-                return ExitCode::SUCCESS;
+                eprintln!("Janus: missing input path. See janus --help.");
+                return ExitCode::FAILURE;
             }
             match legacy_main(&arguments) {
                 Ok(true) => ExitCode::SUCCESS,
@@ -759,10 +954,10 @@ fn main() -> ExitCode {
                     };
                 }
             };
-            match modern_main(cli) {
+            match run_command(cli.command) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
-                    println!("{TAG} Error: {error}");
+                    eprintln!("{TAG} Error: {error}");
                     ExitCode::from(1)
                 }
             }
@@ -796,6 +991,18 @@ fn percent(input: u64, output: u64) -> f64 {
     }
 }
 
+fn size_change(input: u64, output: u64) -> String {
+    if output == input {
+        "unchanged".into()
+    } else if input == 0 {
+        format!("{} larger", format_bytes(output))
+    } else if output < input {
+        format!("{:.1}% smaller", percent(input, output))
+    } else {
+        format!("{:.1}% larger", -percent(input, output))
+    }
+}
+
 fn file_size(path: &Path) -> Result<u64, MediaError> {
     std::fs::metadata(path)
         .map(|metadata| metadata.len())
@@ -805,17 +1012,24 @@ fn file_size(path: &Path) -> Result<u64, MediaError> {
         })
 }
 
-fn decode_any(path: &Path, ffmpeg: Option<&Ffmpeg>) -> Result<image::DynamicImage, MediaError> {
-    let bytes = std::fs::read(path).map_err(|error| MediaError::Io {
-        context: format!("read {}", path.display()),
-        source: error,
-    })?;
-    if let Ok(image) = decode_image(&bytes) {
+fn decode_for_comparison(
+    bytes: &[u8],
+    target: ImageTarget,
+    ffmpeg: Option<&Ffmpeg>,
+) -> Result<image::DynamicImage, MediaError> {
+    if let Ok(image) = decode_image(bytes) {
         return Ok(image);
     }
     let ffmpeg = ffmpeg.ok_or(MediaError::FfmpegMissing)?;
     let directory = tempfile::tempdir().map_err(|error| MediaError::Io {
         context: "create temporary directory".into(),
+        source: error,
+    })?;
+    let path = directory
+        .path()
+        .join(format!("encoded.{}", target.extension()));
+    std::fs::write(&path, bytes).map_err(|error| MediaError::Io {
+        context: "stage encoded image for comparison".into(),
         source: error,
     })?;
     let png = directory.path().join("frame.png");
@@ -845,8 +1059,7 @@ fn media_main(command: MediaCommand) -> Result<(), MediaError> {
     let never = std::sync::atomic::AtomicBool::new(false);
     match command {
         MediaCommand::Probe { file, json } => {
-            let ffmpeg = Ffmpeg::locate()?;
-            let info = ffmpeg.probe(&file)?;
+            let info = Ffmpeg::probe_file(&file)?;
             if json {
                 println!("{}", media_json(&info)?);
             } else {
@@ -887,18 +1100,33 @@ fn media_main(command: MediaCommand) -> Result<(), MediaError> {
             compare: measure,
             json,
         } => {
-            let ffmpeg = Ffmpeg::locate().ok();
+            ensure_distinct(&input, &output)?;
+            let ffmpeg = if matches!(target, ImageTarget::Avif | ImageTarget::Jxl) {
+                Ffmpeg::locate().ok()
+            } else {
+                None
+            };
             let started = Instant::now();
-            let encoded = transcode_image_file(&input, target, quality, ffmpeg.as_ref())?;
-            write_output(&output, &encoded)?;
-            let input_size = file_size(&input)?;
+            let bytes = std::fs::read(&input).map_err(|error| MediaError::Io {
+                context: format!("read {}", input.display()),
+                source: error,
+            })?;
+            let input_size = bytes.len() as u64;
+            let reference = decode_image(&bytes)?;
+            drop(bytes);
+            if reference.color().has_alpha()
+                && matches!(target, ImageTarget::Jpeg | ImageTarget::Avif)
+            {
+                eprintln!("{TAG} Warning: this encoder discards the alpha channel.");
+            }
+            let encoded = encode_image(&reference, target, quality, ffmpeg.as_ref())?;
             let score = if measure {
-                let reference = decode_any(&input, ffmpeg.as_ref())?;
-                let distorted = decode_any(&output, ffmpeg.as_ref())?;
+                let distorted = decode_for_comparison(&encoded, target, ffmpeg.as_ref())?;
                 Some(compare(&reference, &distorted)?)
             } else {
                 None
             };
+            write_output(&output, &encoded)?;
             let summary = serde_json::json!({
                 "input": input, "output": output, "target": target, "quality": quality,
                 "input_size": input_size, "output_size": encoded.len(),
@@ -910,12 +1138,12 @@ fn media_main(command: MediaCommand) -> Result<(), MediaError> {
                 println!("{}", media_json(&summary)?);
             } else {
                 println!(
-                    "{TAG} {} -> {} : {} -> {} ({:.1}% smaller)",
+                    "{TAG} {} -> {} : {} -> {} ({})",
                     input.display(),
                     output.display(),
                     format_bytes(input_size),
                     format_bytes(encoded.len() as u64),
-                    percent(input_size, encoded.len() as u64)
+                    size_change(input_size, encoded.len() as u64)
                 );
                 if let Some(score) = score {
                     println!("  PSNR {:.2} dB, SSIM {:.5}", score.psnr_db, score.ssim);
@@ -935,7 +1163,8 @@ fn media_main(command: MediaCommand) -> Result<(), MediaError> {
             measure,
             json,
         } => {
-            let ffmpeg = Ffmpeg::locate()?;
+            ensure_distinct(&input, &output)?;
+            let (ffmpeg, info) = Ffmpeg::locate_and_probe(&input)?;
             let default_crf = match codec {
                 VideoCodec::H264 | VideoCodec::H265 => 23,
                 VideoCodec::Av1 | VideoCodec::Vp9 => 34,
@@ -958,26 +1187,26 @@ fn media_main(command: MediaCommand) -> Result<(), MediaError> {
                     }
                 }
             };
-            let report = transcode_video(&ffmpeg, &input, &output, &settings, &progress, &never)?;
+            if let Some(reason) = info.conversion_risk() {
+                eprintln!("{TAG} Warning: {reason}. Encoding the first video and at most one audio track as 8-bit YUV 4:2:0.");
+            }
+            let (report, quality) = transcode_with_metrics(
+                &ffmpeg, &info, &output, &settings, &progress, &never, measure,
+            )?;
             if !json {
                 println!();
             }
-            let quality = if measure {
-                Some(ffmpeg.measure_video(&input, &output)?)
-            } else {
-                None
-            };
             if json {
                 let summary = serde_json::json!({ "report": report, "settings": settings, "quality": quality });
                 println!("{}", media_json(&summary)?);
             } else {
                 println!(
-                    "{TAG} {} ({}): {} -> {} ({:.1}% smaller) in {:.1} s",
+                    "{TAG} {} ({}): {} -> {} ({}) in {:.1} s",
                     output.display(),
                     report.encoder,
                     format_bytes(report.input_size),
                     format_bytes(report.output_size),
-                    percent(report.input_size, report.output_size),
+                    size_change(report.input_size, report.output_size),
                     report.elapsed_s
                 );
                 if let Some(quality) = quality {
@@ -993,6 +1222,7 @@ fn media_main(command: MediaCommand) -> Result<(), MediaError> {
             kbps,
             json,
         } => {
+            ensure_distinct(&input, &output)?;
             let started = Instant::now();
             let input_extension = extension_of(&input);
             let output_extension = extension_of(&output);
@@ -1004,7 +1234,10 @@ fn media_main(command: MediaCommand) -> Result<(), MediaError> {
                     source: error,
                 })?;
                 wav_to_flac(&bytes)?.map(|(flac, _)| flac)
-            } else if input_extension == "flac" && output_extension == "wav" {
+            } else if codec == AudioCodec::Flac
+                && input_extension == "flac"
+                && output_extension == "wav"
+            {
                 let bytes = std::fs::read(&input).map_err(|error| MediaError::Io {
                     context: format!("read {}", input.display()),
                     source: error,
@@ -1017,10 +1250,13 @@ fn media_main(command: MediaCommand) -> Result<(), MediaError> {
                 write_output(&output, &bytes)?;
                 "native".to_string()
             } else {
-                let ffmpeg = Ffmpeg::locate()?;
+                let (ffmpeg, info) = Ffmpeg::locate_and_probe(&input)?;
+                if info.streams.len() != 1 || info.chapters != 0 {
+                    eprintln!("{TAG} Warning: exporting only the first audio track.");
+                }
                 transcode_audio(
                     &ffmpeg,
-                    &input,
+                    &info,
                     &output,
                     AudioSettings { codec, kbps },
                     &|_| {},
@@ -1038,11 +1274,11 @@ fn media_main(command: MediaCommand) -> Result<(), MediaError> {
                 println!("{}", media_json(&summary)?);
             } else {
                 println!(
-                    "{TAG} {} ({encoder}): {} -> {} ({:.1}% smaller)",
+                    "{TAG} {} ({encoder}): {} -> {} ({})",
                     output.display(),
                     format_bytes(input_size),
                     format_bytes(output_size),
-                    percent(input_size, output_size)
+                    size_change(input_size, output_size)
                 );
             }
             Ok(())
@@ -1057,6 +1293,20 @@ fn media_main(command: MediaCommand) -> Result<(), MediaError> {
             bundle,
             quiet,
         } => {
+            let archive = if bundle {
+                let path = default_archive_target(&output, ContainerMode::DirectoryBundle)?;
+                ensure_auxiliary_destination(&input, &path)?;
+                Some(path)
+            } else {
+                None
+            };
+            if let Some(path) = report.as_deref() {
+                ensure_report_path(&input, &output, path)?;
+                if let Some(archive) = &archive {
+                    ensure_distinct(archive, path)?;
+                }
+            }
+            warn_profile(profile, true);
             let options = BatchOptions {
                 profile,
                 threads: threads.unwrap_or(0),
@@ -1087,20 +1337,24 @@ fn media_main(command: MediaCommand) -> Result<(), MediaError> {
                 }
             };
             let summary = process_directory(&input, &output, &options, &events)?;
+            warn_skipped(&summary.skipped);
+            warn_fallbacks(&summary);
             if let Some(path) = report {
                 write_output(&path, media_json(&summary)?.as_bytes())?;
             }
-            println!(
-                "{TAG} {} -> {} ({:.1}% smaller) in {:.1} s, {} failures",
-                format_bytes(summary.input_size),
-                format_bytes(summary.output_size),
-                percent(summary.input_size, summary.output_size),
-                summary.wall_s,
-                summary.failures
-            );
-            if bundle {
-                let archive = with_suffix(&output, ".jan");
+            if !quiet {
+                println!(
+                    "{TAG} {} -> {} ({}) in {:.1} s, {} fallbacks",
+                    format_bytes(summary.input_size),
+                    format_bytes(summary.output_size),
+                    size_change(summary.input_size, summary.output_size),
+                    summary.wall_s,
+                    summary.failures
+                );
+            }
+            if let Some(archive) = archive {
                 let options = CompressOptions {
+                    threads: options.threads,
                     store_incompressible: true,
                     ..CompressOptions::default()
                 };
@@ -1110,13 +1364,42 @@ fn media_main(command: MediaCommand) -> Result<(), MediaError> {
                     &options,
                     &ConsoleProgress::new("Packing", quiet),
                 )?;
-                println!(
-                    "{TAG} bundle {}: {}",
-                    archive.display(),
-                    format_bytes(report.archive.compressed_size)
-                );
+                if !quiet {
+                    println!(
+                        "{TAG} bundle {}: {}",
+                        archive.display(),
+                        format_bytes(report.archive.compressed_size)
+                    );
+                }
             }
             Ok(())
+        }
+    }
+}
+
+fn warn_profile(profile: MediaProfile, batch: bool) {
+    let message = match profile {
+        MediaProfile::Lossless if batch => "lossless batch can change file formats and metadata",
+        MediaProfile::Lossless => {
+            "lossless preserves raster pixels, but image bytes and metadata may change"
+        }
+        MediaProfile::Balanced | MediaProfile::Small => {
+            "lossy conversion can change quality, metadata and file names"
+        }
+    };
+    eprintln!("{TAG} Warning: {message}. Use plain 'janus pack' for byte-exact files.");
+}
+
+fn warn_skipped(paths: &[PathBuf]) {
+    for path in paths {
+        eprintln!("{TAG} Warning: skipped non-regular file {}", path.display());
+    }
+}
+
+fn warn_fallbacks(report: &janus::media::batch::BatchReport) {
+    for item in &report.items {
+        if let Some(error) = &item.error {
+            eprintln!("{TAG} Warning: kept original {} ({error})", item.source);
         }
     }
 }
@@ -1126,44 +1409,61 @@ fn run_media_pack(
     output: &Path,
     profile: MediaProfile,
     compress: CompressOptions,
+    log: Option<&Path>,
     quiet: bool,
 ) -> Result<(), ArchiveError> {
     ensure_distinct(directory, output)?;
+    check_log(log, directory, output)?;
+    warn_profile(profile, false);
     let started = Instant::now();
     let options = MediaPackOptions {
         profile,
         compress,
-        media_threads: 0,
+        media_threads: compress.threads,
     };
     let progress = ConsoleProgress::new("Packing", quiet);
     let report =
-        pack_media_directory(directory, output, &options, &progress).map_err(
-            |error| match error {
-                MediaError::Archive(error) => error,
-                other => ArchiveError::InvalidArgument(other.to_string()),
-            },
-        )?;
+        pack_media_directory(directory, output, &options, &progress).map_err(archive_error)?;
     progress.clear();
-    for file in &report.encoded {
-        if !quiet {
-            println!(
-                "  {} [{}] {} -> {}",
-                file.path,
-                file.codec,
-                format_bytes(file.original_size),
-                format_bytes(file.encoded_size)
+    warn_skipped(&report.pack.skipped);
+    for file in &report.retained {
+        if file.error {
+            eprintln!(
+                "{TAG} Warning: kept original {} ({})",
+                file.path, file.reason
             );
         }
     }
+    if let Some(batch) = &report.batch {
+        warn_fallbacks(batch);
+    }
+    if let Some(log) = log {
+        let json = to_json(&report)?;
+        janus::archive::fsio::write_atomically(log, |writer| {
+            writer.write_all_bytes(json.as_bytes())
+        })?;
+    }
+    if quiet {
+        return Ok(());
+    }
+    for file in &report.encoded {
+        println!(
+            "  {} [{}] {} -> {}",
+            file.path,
+            file.codec,
+            format_bytes(file.original_size),
+            format_bytes(file.encoded_size)
+        );
+    }
     let compressed = report.pack.archive.compressed_size;
     println!(
-        "{TAG} {} ({} profile): {} files, {} -> {} ({:.1}% smaller) in {:.1} s",
+        "{TAG} {} ({} profile): {} files, {} -> {} ({}) in {:.1} s",
         output.display(),
         profile.name(),
         report.pack.files,
         format_bytes(report.source_bytes),
         format_bytes(compressed),
-        percent(report.source_bytes, compressed),
+        size_change(report.source_bytes, compressed),
         started.elapsed().as_secs_f64()
     );
     Ok(())

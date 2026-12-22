@@ -52,6 +52,11 @@ pub fn plan_segments(total_size: u64, target: usize) -> Result<Vec<SegmentBounda
         }]);
     }
     let count = total_size.div_ceil(target);
+    if count > u64::from(u16::MAX) {
+        return Err(ArchiveError::TooManySegments(
+            usize::try_from(count).unwrap_or(usize::MAX),
+        ));
+    }
     let base = total_size / count;
     let remainder = total_size % count;
     let mut offset = 0;
@@ -171,6 +176,10 @@ mod tests {
     fn rejects_invalid_targets() {
         assert!(plan_segments(1, 0).is_err());
         assert!(plan_segments(1, MAX_SEGMENT_SIZE + 1).is_err());
+        assert!(matches!(
+            plan_segments(u64::MAX, 1),
+            Err(ArchiveError::TooManySegments(_))
+        ));
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub const LEGACY_TOTAL_SIZE_LEN: usize = 8;
 pub enum ContainerMode {
     /// A single file (mode `0x02`, the only mode written by Janus 0.2).
     SingleFile,
-    /// A directory bundle produced by Janus 0.3 (mode `0x03`).
+    /// A directory bundle (mode `0x03`, introduced in Janus 0.3).
     DirectoryBundle,
 }
 
@@ -51,6 +51,8 @@ impl ContainerMode {
 #[serde(rename_all = "kebab-case")]
 pub enum Algorithm {
     Store,
+    /// Wire identifier 1 stores a Brotli stream. Its quality is not in the header.
+    #[serde(rename = "brotli", alias = "brotli-l11")]
     BrotliL11,
     LzmaUltra,
 }
@@ -76,7 +78,7 @@ impl Algorithm {
     pub fn name(self) -> &'static str {
         match self {
             Algorithm::Store => "store",
-            Algorithm::BrotliL11 => "brotli-l11",
+            Algorithm::BrotliL11 => "brotli",
             Algorithm::LzmaUltra => "lzma-ultra",
         }
     }

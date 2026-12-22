@@ -1,0 +1,34 @@
+name: Archive or restore problem
+description: Report a problem with packing, verification, extraction or conversion.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: Remove private paths and filenames. A small generated example is enough.
+  - type: input
+    id: version
+    attributes:
+      label: Janus version and platform
+      placeholder: Janus 0.4.0, Windows 11 x64
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: Commands and steps to reproduce
+      description: Include the flags you used and how to generate a sample.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual result
+      description: For media, specify whether bytes, pixels, samples or paths changed.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Optional diagnostics
+      description: Include redacted warnings, a summary plan, or FFmpeg versions if relevant.

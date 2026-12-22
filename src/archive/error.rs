@@ -58,6 +58,8 @@ pub enum ArchiveError {
     },
     #[error("unsafe path in directory bundle: {0}")]
     UnsafeBundlePath(String),
+    #[error("source mismatch: {0}")]
+    SourceMismatch(String),
     #[error("operation cancelled")]
     Cancelled,
     #[error("corrupt directory bundle: {0}")]

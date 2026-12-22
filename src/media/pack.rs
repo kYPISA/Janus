@@ -13,21 +13,40 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::archive::bundle::{scan_directory, BundleSource, EntryEncoding, EntryKind, PackReport};
+use crate::archive::bundle::{
+    scan_directory, scan_for_archive, BundleSource, DirectoryScan, EntryEncoding, EntryKind,
+    PackReport,
+};
 use crate::archive::container::{compress_source, CompressOptions, ProgressObserver};
 use crate::archive::format::ContainerMode;
+use crate::archive::EngineSelection;
 use crate::media::audio::wav_to_exact_flac;
-use crate::media::batch::{process_directory, BatchOptions, BatchReport};
-use crate::media::image::{encode_lossless_file_bytes, PixelCodec, RestoreFormat};
+use crate::media::batch::{process_scan, BatchOptions, BatchReport};
+use crate::media::image::{encode_raster, inspect_raster, RestoreFormat};
+use crate::media::pixel::PixelEncodeInfo;
 use crate::media::profile::MediaProfile;
 use crate::media::{
     extension_of, MediaError, ENCODING_FLAC_WAV, ENCODING_JPIX, ENCODING_WEBP_LOSSLESS,
 };
 
-/// Codec id, layout byte, restore byte and encoded payload.
-type EncodedData = (u8, u8, u8, Vec<u8>);
-/// Codec id, layout byte, restore byte, path of the staged payload and its size.
-type StoredData = (u8, u8, u8, PathBuf, u64);
+enum Candidate {
+    Encoded(EntryEncoding, Vec<u8>, Option<PixelEncodeInfo>),
+    Keep(&'static str),
+}
+
+enum Outcome {
+    Encoded(EntryEncoding, PathBuf, u64, Option<PixelEncodeInfo>),
+    Retained(String, bool),
+    Pass,
+}
+
+/// A candidate kept in its original form, including failed conversion attempts.
+#[derive(Debug, Clone, Serialize)]
+pub struct RetainedFile {
+    pub path: String,
+    pub reason: String,
+    pub error: bool,
+}
 
 /// One file stored in encoded form.
 #[derive(Debug, Clone, Serialize)]
@@ -36,6 +55,8 @@ pub struct EncodedFile {
     pub codec: &'static str,
     pub original_size: u64,
     pub encoded_size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jpix: Option<PixelEncodeInfo>,
 }
 
 /// Result of a media-aware pack.
@@ -45,6 +66,7 @@ pub struct MediaPackReport {
     pub source_bytes: u64,
     pub pack: PackReport,
     pub encoded: Vec<EncodedFile>,
+    pub retained: Vec<RetainedFile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch: Option<BatchReport>,
 }
@@ -71,38 +93,49 @@ fn quick_compressed_size(bytes: &[u8]) -> usize {
     }
 }
 
-/// Encodes one candidate file; keeps the pixel/sample form only when it beats a fast
-/// byte-level compression of the original (synthetic tones or flat bitmaps can compress
-/// better as bytes than as FLAC/WebP).
-fn encode_entry(path: &Path, bytes: &[u8]) -> Result<Option<EncodedData>, MediaError> {
-    let encoded = encode_entry_unchecked(path, bytes)?;
-    Ok(encoded.filter(|(_, _, _, data)| data.len() < quick_compressed_size(bytes)))
-}
-
-fn encode_entry_unchecked(path: &Path, bytes: &[u8]) -> Result<Option<EncodedData>, MediaError> {
-    let extension = extension_of(path);
-    if RestoreFormat::from_extension(&extension).is_some() {
-        return Ok(
-            encode_lossless_file_bytes(&extension, bytes)?.map(|encoded| {
-                let codec = match encoded.codec {
-                    PixelCodec::Jpix => ENCODING_JPIX,
-                    PixelCodec::WebpLossless => ENCODING_WEBP_LOSSLESS,
-                };
-                (
-                    codec,
-                    encoded.layout.to_byte(),
-                    encoded.restore.to_byte(),
-                    encoded.data,
-                )
-            }),
-        );
+fn encode_entry(
+    extension: &str,
+    bytes: &[u8],
+    selection: EngineSelection,
+) -> Result<Candidate, MediaError> {
+    let (codec, layout, restore, data, jpix) =
+        if let Some(format) = RestoreFormat::from_extension(extension) {
+            let header = inspect_raster(extension, std::io::Cursor::new(bytes))?;
+            if let Some(reason) = header.keep {
+                return Ok(Candidate::Keep(reason));
+            }
+            let Some(image) = encode_raster(format, bytes, selection)? else {
+                return Ok(Candidate::Keep("no smaller restorable image"));
+            };
+            (
+                image.codec.to_byte(),
+                image.layout.to_byte(),
+                image.restore.to_byte(),
+                image.data,
+                image.jpix,
+            )
+        } else {
+            let Some(encoded) = wav_to_exact_flac(bytes)? else {
+                return Ok(Candidate::Keep(
+                    "unsupported PCM or no gain from exact FLAC",
+                ));
+            };
+            (ENCODING_FLAC_WAV, 0, 0, encoded, None)
+        };
+    // Include the additional encoded-entry fields in the size comparison.
+    if data.len() + 11 >= quick_compressed_size(bytes) {
+        return Ok(Candidate::Keep("byte compression was smaller"));
     }
-    if matches!(extension.as_str(), "wav" | "wave") {
-        if let Some(encoded) = wav_to_exact_flac(bytes)? {
-            return Ok(Some((ENCODING_FLAC_WAV, 0, 0, encoded)));
-        }
-    }
-    Ok(None)
+    Ok(Candidate::Encoded(
+        EntryEncoding {
+            codec,
+            layout,
+            restore,
+            original_size: bytes.len() as u64,
+        },
+        data,
+        jpix,
+    ))
 }
 
 fn codec_name(codec: u8) -> &'static str {
@@ -115,13 +148,12 @@ fn codec_name(codec: u8) -> &'static str {
 }
 
 fn pack_tree(
-    root: &Path,
+    mut scan: DirectoryScan,
     output: &Path,
     options: &MediaPackOptions,
     workspace: &Path,
     observer: &dyn ProgressObserver,
-) -> Result<(PackReport, Vec<EncodedFile>, u64), MediaError> {
-    let mut scan = scan_directory(root, Some(output))?;
+) -> Result<MediaPackReport, MediaError> {
     let source_bytes = scan.manifest.data_size();
     let file_entries: Vec<usize> = scan
         .manifest
@@ -135,7 +167,7 @@ fn pack_tree(
         .num_threads(options.media_threads)
         .build()
         .map_err(|error| MediaError::Unsupported(format!("thread pool: {error}")))?;
-    let outcomes: Vec<Result<Option<StoredData>, MediaError>> = pool.install(|| {
+    let outcomes: Vec<Result<Outcome, MediaError>> = pool.install(|| {
         scan.files
             .par_iter()
             .enumerate()
@@ -143,49 +175,64 @@ fn pack_tree(
                 if observer.is_cancelled() {
                     return Err(MediaError::Cancelled);
                 }
+                // A lossy batch has already chosen the final file for every input.
+                // In particular, do not re-encode a fallback copy.
+                if options.profile != MediaProfile::Lossless {
+                    return Ok(Outcome::Pass);
+                }
                 let extension = extension_of(path);
-                let candidate = RestoreFormat::from_extension(&extension).is_some()
-                    || matches!(extension.as_str(), "wav" | "wave");
-                if !candidate {
-                    return Ok(None);
+                if RestoreFormat::from_extension(&extension).is_none()
+                    && !matches!(extension.as_str(), "wav" | "wave")
+                {
+                    return Ok(Outcome::Pass);
                 }
                 let bytes = fs::read(path)
                     .map_err(|error| MediaError::io(format!("read {}", path.display()), error))?;
-                let Ok(Some((codec, layout, restore, data))) = encode_entry(path, &bytes) else {
-                    return Ok(None);
-                };
-                let stored = workspace.join(format!("{position}.enc"));
-                fs::write(&stored, &data).map_err(|error| {
-                    MediaError::io(format!("write {}", stored.display()), error)
-                })?;
-                Ok(Some((codec, layout, restore, stored, data.len() as u64)))
+                if bytes.len() as u64 != scan.manifest.entries[file_entries[position]].size {
+                    return Err(MediaError::Corrupt(format!(
+                        "{} changed during packing",
+                        path.display()
+                    )));
+                }
+                match encode_entry(&extension, &bytes, options.compress.selection) {
+                    Ok(Candidate::Encoded(encoding, data, jpix)) => {
+                        let stored = workspace.join(format!("{position}.enc"));
+                        fs::write(&stored, &data).map_err(|error| {
+                            MediaError::io(format!("write {}", stored.display()), error)
+                        })?;
+                        Ok(Outcome::Encoded(encoding, stored, data.len() as u64, jpix))
+                    }
+                    Ok(Candidate::Keep(reason)) => Ok(Outcome::Retained(reason.into(), false)),
+                    Err(error) => Ok(Outcome::Retained(error.to_string(), true)),
+                }
             })
             .collect()
     });
     let mut encoded = Vec::new();
+    let mut retained = Vec::new();
     for (position, outcome) in outcomes.into_iter().enumerate() {
-        let Some((codec, layout, restore, stored, size)) = outcome? else {
-            continue;
-        };
-        let Some(&entry_index) = file_entries.get(position) else {
-            continue;
-        };
-        let entry = &mut scan.manifest.entries[entry_index];
-        encoded.push(EncodedFile {
-            path: entry.path.clone(),
-            codec: codec_name(codec),
-            original_size: entry.size,
-            encoded_size: size,
-        });
-        entry.encoding = Some(EntryEncoding {
-            codec,
-            layout,
-            restore,
-            original_size: entry.size,
-        });
-        entry.kind = EntryKind::Encoded;
-        entry.size = size;
-        scan.files[position] = stored;
+        let entry = &mut scan.manifest.entries[file_entries[position]];
+        match outcome? {
+            Outcome::Encoded(encoding, stored, size, jpix) => {
+                encoded.push(EncodedFile {
+                    path: entry.path.clone(),
+                    codec: codec_name(encoding.codec),
+                    original_size: entry.size,
+                    encoded_size: size,
+                    jpix,
+                });
+                entry.encoding = Some(encoding);
+                entry.kind = EntryKind::Encoded;
+                entry.size = size;
+                scan.files[position] = stored;
+            }
+            Outcome::Retained(reason, error) => retained.push(RetainedFile {
+                path: entry.path.clone(),
+                reason,
+                error,
+            }),
+            Outcome::Pass => {}
+        }
     }
     let source = BundleSource::new(&scan);
     let mut compress = options.compress;
@@ -205,7 +252,14 @@ fn pack_tree(
         data_bytes: scan.manifest.restored_size(),
         archive,
     };
-    Ok((pack, encoded, source_bytes))
+    Ok(MediaPackReport {
+        profile: options.profile,
+        pack,
+        encoded,
+        retained,
+        source_bytes,
+        batch: None,
+    })
 }
 
 /// Packs `root` into a directory bundle with media-aware coding (see module docs).
@@ -215,6 +269,9 @@ pub fn pack_media_directory(
     options: &MediaPackOptions,
     observer: &dyn ProgressObserver,
 ) -> Result<MediaPackReport, MediaError> {
+    // The destination may be inside the input. Take the snapshot before
+    // creating any working directories next to the archive.
+    let scan = scan_for_archive(root, output)?;
     let parent = match output.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
@@ -225,12 +282,12 @@ pub fn pack_media_directory(
         .map_err(|error| {
             MediaError::io(format!("create staging in {}", parent.display()), error)
         })?;
-    let (pack_root, batch, original_bytes) = match options.profile {
-        MediaProfile::Lossless => (root.to_path_buf(), None, None),
+    let (pack_scan, batch, original_bytes) = match options.profile {
+        MediaProfile::Lossless => (scan, None, None),
         profile => {
             let staged = workspace.path().join("tree");
-            let batch = process_directory(
-                root,
+            let batch = process_scan(
+                &scan,
                 &staged,
                 &BatchOptions {
                     profile,
@@ -240,19 +297,20 @@ pub fn pack_media_directory(
                 &|_| {},
             )?;
             let original = batch.input_size;
-            (staged, Some(batch), Some(original))
+            let mut staged_scan = scan_directory(&staged, None)?;
+            if staged_scan.files.len() != scan.files.len() {
+                return Err(MediaError::Corrupt("incomplete media batch".into()));
+            }
+            staged_scan.skipped = scan.skipped;
+            (staged_scan, Some(batch), Some(original))
         }
     };
     let encoded_dir = workspace.path().join("encoded");
     fs::create_dir_all(&encoded_dir).map_err(|error| MediaError::io("create staging", error))?;
-    let (pack, encoded, scanned) = pack_tree(&pack_root, output, options, &encoded_dir, observer)?;
-    Ok(MediaPackReport {
-        profile: options.profile,
-        source_bytes: original_bytes.unwrap_or(scanned),
-        pack,
-        encoded,
-        batch,
-    })
+    let mut report = pack_tree(pack_scan, output, options, &encoded_dir, observer)?;
+    report.source_bytes = original_bytes.unwrap_or(report.source_bytes);
+    report.batch = batch;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -299,6 +357,92 @@ mod tests {
     }
 
     #[test]
+    fn output_inside_input_never_packs_itself_or_its_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("assets.jan");
+        fs::write(tmp.path().join("asset.txt"), b"level 1").unwrap();
+        for profile in [MediaProfile::Lossless, MediaProfile::Balanced] {
+            let options = MediaPackOptions {
+                profile,
+                ..Default::default()
+            };
+            pack_media_directory(tmp.path(), &output, &options, &NoProgress).unwrap();
+            let manifest = crate::list_bundle(&output).unwrap();
+            assert_eq!(manifest.entries.len(), 1);
+            assert_eq!(manifest.entries[0].path, "asset.txt");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_input_preserves_previous_archive() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src");
+        fs::create_dir(&source).unwrap();
+        let path = source.join("locked.png");
+        let output = tmp.path().join("old.jan");
+        fs::write(&output, b"previous").unwrap();
+        fs::write(&path, b"placeholder").unwrap();
+        let _lock = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let options = MediaPackOptions {
+            profile: MediaProfile::Balanced,
+            ..Default::default()
+        };
+        assert!(pack_media_directory(&source, &output, &options, &NoProgress).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn multi_page_tiff_and_16_bit_png_keep_their_information() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("assets");
+        fs::create_dir(&input).unwrap();
+        let tiff = input.join("layers.tiff");
+        {
+            let mut writer =
+                tiff::encoder::TiffEncoder::new(fs::File::create(&tiff).unwrap()).unwrap();
+            for value in [7, 42] {
+                writer
+                    .write_image::<tiff::encoder::colortype::Gray8>(32, 32, &[value; 1024])
+                    .unwrap();
+            }
+        }
+        let map = image::ImageBuffer::from_fn(64, 64, |x, y| image::Luma([(x + y * 352) as u16]));
+        map.save(input.join("terrain.png")).unwrap();
+        for profile in [
+            MediaProfile::Lossless,
+            MediaProfile::Balanced,
+            MediaProfile::Small,
+        ] {
+            let archive = tmp.path().join(format!("{}.jan", profile.name()));
+            let plan = crate::media::plan::plan_directory(&input, Some(profile)).unwrap();
+            assert!(plan.items[0].action.contains("multi-page"));
+            let options = MediaPackOptions {
+                profile,
+                ..Default::default()
+            };
+            pack_media_directory(&input, &archive, &options, &NoProgress).unwrap();
+            let restored = tmp.path().join(profile.name());
+            unpack_directory(&archive, &restored, 1, &NoProgress).unwrap();
+            assert_eq!(
+                fs::read(restored.join("layers.tiff")).unwrap(),
+                fs::read(&tiff).unwrap()
+            );
+            assert_eq!(
+                image::open(restored.join("terrain.png"))
+                    .unwrap()
+                    .to_luma16(),
+                map
+            );
+        }
+    }
+
+    #[test]
     fn lossless_pack_restores_pixels_and_samples() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("in");
@@ -313,6 +457,22 @@ mod tests {
             pack_media_directory(&root, &archive, &MediaPackOptions::default(), &NoProgress)
                 .unwrap();
         assert_eq!(report.encoded.len(), 2);
+        let check = crate::verify_archive(&archive, 2, &NoProgress).unwrap();
+        assert_eq!((check.files, check.encoded_files), (3, 2));
+        let check = crate::verify_against(&archive, &root, 2, &NoProgress).unwrap();
+        let stats = check.comparison.unwrap();
+        assert_eq!((stats.byte_exact_files, stats.pixel_exact_files), (2, 1));
+        let mut changed = image::load_from_memory(&png_bytes).unwrap().to_rgba8();
+        changed.get_pixel_mut(1, 2).0[3] ^= 1;
+        changed.save(root.join("img/a.png")).unwrap();
+        let mismatch = crate::verify_against(&archive, &root, 1, &NoProgress).unwrap_err();
+        assert!(mismatch.to_string().contains("pixels differ: img/a.png"));
+        fs::write(root.join("img/a.png"), &png_bytes).unwrap();
+        let mut changed = wav_bytes.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        fs::write(root.join("song.wav"), changed).unwrap();
+        let mismatch = crate::verify_against(&archive, &root, 1, &NoProgress).unwrap_err();
+        assert!(mismatch.to_string().contains("song.wav"));
         let restored = temp.path().join("restored");
         unpack_directory(&archive, &restored, 1, &NoProgress).unwrap();
         let original = image::load_from_memory(&png_bytes).unwrap().to_rgba8();

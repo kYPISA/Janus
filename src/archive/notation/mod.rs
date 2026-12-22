@@ -1,17 +1,19 @@
 //! Janus Notation: a reversible token-substitution transform for structured text.
 //!
-//! This is a Rust port of `libjanus_notation` from Janus 0.2. Streams produced by
-//! either implementation decode identically.
+//! The dictionary and template encoders use the same token format. The decoder
+//! also accepts notation streams from Janus 0.2.
 
 mod decoder;
 mod encoder;
 mod segment;
+mod templates;
 mod token;
 mod varint;
 
 pub use decoder::NotationDecoder;
 pub use encoder::{NotationConfig, NotationEncoder, WhitespaceMode};
 pub use segment::{decode_segment, encode_segment, EncodedSegment};
+pub(crate) use templates::encode_templates;
 pub use token::{
     is_escape_byte, NotationToken, ADAPTIVE_BEGIN, ADAPTIVE_END, CORE_END, MAX_ADAPTIVE_TOKENS,
 };

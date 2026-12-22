@@ -2,29 +2,15 @@
 setlocal
 cd /d "%~dp0"
 
-where cargo >nul 2>nul
-if errorlevel 1 (
-    echo [build] cargo not found. Install Rust from https://rustup.rs and reopen the terminal.
-    exit /b 1
-)
+where cargo >nul 2>nul || (echo Install Rust from https://rustup.rs and reopen the terminal. & exit /b 1)
+where python >nul 2>nul || (echo Packaging requires Python 3.10 or newer. & exit /b 1)
 
-echo [build] cargo build --release
-cargo build --release
-if errorlevel 1 (
-    echo [build] Build FAILED.
-    exit /b 1
-)
+if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=target"
+set "TARGET=x86_64-pc-windows-msvc"
+set "RUSTFLAGS=%RUSTFLAGS% -Ctarget-feature=+crt-static"
+set "RELEASE=%CARGO_TARGET_DIR%\%TARGET%\release"
 
-if not exist build mkdir build
-copy /Y "target\release\janus.exe" "build\janus.exe" >nul || goto :copyfail
-if exist "target\release\janus.dll" copy /Y "target\release\janus.dll" "build\janus.dll" >nul
-if exist "target\release\janus.dll.lib" copy /Y "target\release\janus.dll.lib" "build\janus.lib" >nul
-copy /Y "include\janus_lib.h" "build\janus_lib.h" >nul
-
-echo [build] Done. Files in %CD%\build:
-dir /b build
-exit /b 0
-
-:copyfail
-echo [build] Could not copy build artifacts.
-exit /b 1
+rem Build separately because the executable and library share a PDB name.
+cargo build --target %TARGET% --release --locked --lib || exit /b 1
+cargo build --target %TARGET% --release --locked --bin janus || exit /b 1
+python -B tools\package.py --platform windows --bin-dir "%RELEASE%" || exit /b 1

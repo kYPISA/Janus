@@ -10,7 +10,7 @@ use std::time::Instant;
 use flacenc::error::Verify;
 use serde::{Deserialize, Serialize};
 
-use crate::media::ffmpeg::Ffmpeg;
+use crate::media::ffmpeg::{Ffmpeg, MediaInfo};
 use crate::media::MediaError;
 
 /// Audio codecs available for transcoding.
@@ -67,39 +67,107 @@ pub struct PcmSpec {
     pub bits_per_sample: u16,
 }
 
+pub(crate) fn supported_pcm(spec: hound::WavSpec) -> bool {
+    spec.sample_format == hound::SampleFormat::Int
+        && matches!(spec.bits_per_sample, 8 | 16 | 24)
+        && (1..=8).contains(&spec.channels)
+        && spec.sample_rate != 0
+}
+
+// FLAC accepts little-endian PCM directly. Borrow the WAV data a block at a
+// time instead of keeping two full copies of the recording as i32 samples.
+struct WavSource<'a> {
+    remaining: &'a [u8],
+    frames: usize,
+    spec: hound::WavSpec,
+    signed: Vec<u8>,
+}
+
+impl flacenc::source::Source for WavSource<'_> {
+    fn channels(&self) -> usize {
+        usize::from(self.spec.channels)
+    }
+
+    fn bits_per_sample(&self) -> usize {
+        usize::from(self.spec.bits_per_sample)
+    }
+
+    fn sample_rate(&self) -> usize {
+        self.spec.sample_rate as usize
+    }
+
+    fn len_hint(&self) -> Option<usize> {
+        Some(self.frames)
+    }
+
+    fn read_samples<F: flacenc::source::Fill>(
+        &mut self,
+        block_size: usize,
+        dest: &mut F,
+    ) -> Result<usize, flacenc::error::SourceError> {
+        let width = self.bits_per_sample() / 8;
+        let stride = width * self.channels();
+        let size = self.remaining.len().min(block_size * stride);
+        let (block, rest) = self.remaining.split_at(size);
+        if width == 1 {
+            // Eight-bit PCM in a WAV container is unsigned.
+            self.signed.clear();
+            self.signed.extend(block.iter().map(|sample| sample ^ 0x80));
+            dest.fill_le_bytes(&self.signed, 1)?;
+        } else {
+            dest.fill_le_bytes(block, width)?;
+        }
+        self.remaining = rest;
+        Ok(size / stride)
+    }
+}
+
 /// Encodes integer PCM WAV (8/16/24-bit) to FLAC natively. `Ok(None)` when unsupported.
 pub fn wav_to_flac(bytes: &[u8]) -> Result<Option<(Vec<u8>, PcmSpec)>, MediaError> {
-    let Ok(mut reader) = hound::WavReader::new(Cursor::new(bytes)) else {
+    encode_wav(bytes, true)
+}
+
+pub(crate) fn encode_wav(
+    bytes: &[u8],
+    parallel: bool,
+) -> Result<Option<(Vec<u8>, PcmSpec)>, MediaError> {
+    let Ok(reader) = hound::WavReader::new(Cursor::new(bytes)) else {
         return Ok(None);
     };
     let spec = reader.spec();
-    if spec.sample_format != hound::SampleFormat::Int
-        || !matches!(spec.bits_per_sample, 8 | 16 | 24)
-        || spec.channels == 0
-        || spec.channels > 8
-        || spec.sample_rate == 0
+    if !supported_pcm(spec) || reader.duration() == 0 {
+        return Ok(None);
+    }
+    let Some((start, length)) = data_chunk(bytes) else {
+        return Ok(None);
+    };
+    let frames = reader.duration() as usize;
+    if reader.into_inner().position() != start as u64
+        || length != frames * usize::from(spec.channels) * usize::from(spec.bits_per_sample / 8)
     {
         return Ok(None);
     }
-    let samples = match reader.samples::<i32>().collect::<Result<Vec<i32>, _>>() {
-        Ok(samples) => samples,
-        Err(_) => return Ok(None),
+    let source = WavSource {
+        remaining: &bytes[start..start + length],
+        frames,
+        spec,
+        signed: Vec::new(),
     };
-    if samples.is_empty() || samples.len() % usize::from(spec.channels) != 0 {
-        return Ok(None);
-    }
-    let config = flacenc::config::Encoder::default()
+    let mut config = flacenc::config::Encoder::default();
+    // Batch jobs already run in a worker pool.
+    config.multithread = parallel && frames > config.block_size * 4;
+    let config = config
         .into_verified()
         .map_err(|(_, error)| audio_error(format!("{error:?}")))?;
-    let source = flacenc::source::MemSource::from_samples(
-        &samples,
-        usize::from(spec.channels),
-        usize::from(spec.bits_per_sample),
-        spec.sample_rate as usize,
-    );
     let block_size = config.block_size;
-    let stream = flacenc::encode_with_fixed_block_size(&config, source, block_size)
+    let mut stream = flacenc::encode_with_fixed_block_size(&config, source, block_size)
         .map_err(|error| audio_error(format!("{error:?}")))?;
+    // Fixed-block STREAMINFO excludes a shorter final block from the
+    // minimum (RFC 9639, section 8.2). Readers use this for frame offsets.
+    stream
+        .stream_info_mut()
+        .set_block_sizes(block_size, block_size)
+        .map_err(audio_error)?;
     let mut sink = flacenc::bitsink::ByteSink::new();
     flacenc::component::BitRepr::write(&stream, &mut sink)
         .map_err(|error| audio_error(format!("{error:?}")))?;
@@ -108,7 +176,7 @@ pub fn wav_to_flac(bytes: &[u8]) -> Result<Option<(Vec<u8>, PcmSpec)>, MediaErro
         sample_rate: spec.sample_rate,
         bits_per_sample: spec.bits_per_sample,
     };
-    Ok(Some((sink.as_slice().to_vec(), pcm)))
+    Ok(Some((sink.into_inner(), pcm)))
 }
 
 /// Decodes FLAC to interleaved integer samples (original bit depth) plus parameters.
@@ -177,13 +245,25 @@ pub fn decode_flac(data: &[u8]) -> Result<(Vec<i32>, PcmSpec), MediaError> {
             }
         }
     }
+    if samples.is_empty() || decoder.finalize().verify_ok == Some(false) {
+        return Err(MediaError::Corrupt(
+            "incomplete or damaged FLAC samples".into(),
+        ));
+    }
     if let Some(frames) = parameters.n_frames {
-        let limit = usize::try_from(frames)
-            .unwrap_or(usize::MAX)
-            .saturating_mul(channels);
-        if samples.len() > limit {
-            samples.truncate(limit);
+        let expected = usize::try_from(frames)
+            .ok()
+            .and_then(|n| n.checked_mul(channels))
+            .ok_or_else(|| MediaError::Corrupt("FLAC frame count overflow".into()))?;
+        // Janus 0.3 padded the final 4096-frame block with silence. Accept
+        // that legacy tail, but never silently shorten a truncated file.
+        if samples.len() < expected
+            || samples.len() - expected >= 4096 * channels
+            || samples[expected..].iter().any(|&sample| sample != 0)
+        {
+            return Err(MediaError::Corrupt("FLAC sample count mismatch".into()));
         }
+        samples.truncate(expected);
     }
     Ok((
         samples,
@@ -268,15 +348,13 @@ pub fn wav_to_exact_flac(bytes: &[u8]) -> Result<Option<Vec<u8>>, MediaError> {
     let Some((start, length)) = data_chunk(bytes) else {
         return Ok(None);
     };
-    let Some((flac, pcm)) = wav_to_flac(bytes)? else {
+    let Some((flac, pcm)) = encode_wav(bytes, false)? else {
         return Ok(None);
     };
-    let Ok(reader) = hound::WavReader::new(Cursor::new(bytes)) else {
-        return Ok(None);
-    };
-    let spec = reader.spec();
-    let block_align = usize::from(spec.channels) * usize::from(pcm.bits_per_sample / 8);
-    if block_align == 0 || length % block_align != 0 || pcm.bits_per_sample != spec.bits_per_sample
+    // Header/trailer plus magic, two lengths and CRC must beat the PCM.
+    if flac.len() + 16 >= length
+        || start > u32::MAX as usize
+        || bytes.len() - start - length > u32::MAX as usize
     {
         return Ok(None);
     }
@@ -287,7 +365,7 @@ pub fn wav_to_exact_flac(bytes: &[u8]) -> Result<Option<Vec<u8>>, MediaError> {
     if restored.as_deref() != Some(&bytes[start..start + length]) {
         return Ok(None);
     }
-    let mut output = Vec::with_capacity(flac.len() + start + 64);
+    let mut output = Vec::with_capacity(flac.len() + bytes.len() - length + 16);
     output.extend_from_slice(EXACT_MAGIC);
     push_block(&mut output, &bytes[..start]);
     push_block(&mut output, &bytes[start + length..]);
@@ -340,8 +418,21 @@ pub fn transcode_audio(
     progress: &(dyn Fn(f64) + Sync),
     cancel: &AtomicBool,
 ) -> Result<AudioReport, MediaError> {
-    let started = Instant::now();
     let info = ffmpeg.probe(input)?;
+    transcode_probed(ffmpeg, &info, output, settings, progress, cancel)
+}
+
+/// Encode using the same metadata that was checked when planning a batch.
+pub fn transcode_probed(
+    ffmpeg: &Ffmpeg,
+    info: &MediaInfo,
+    output: &Path,
+    settings: AudioSettings,
+    progress: &(dyn Fn(f64) + Sync),
+    cancel: &AtomicBool,
+) -> Result<AudioReport, MediaError> {
+    let started = Instant::now();
+    let input = &info.path;
     if info.audio().is_none() {
         return Err(MediaError::Unsupported(format!(
             "{} has no audio stream",
@@ -362,10 +453,7 @@ pub fn transcode_audio(
     arguments.extend(["-map", "0:a:0", "-vn", "-c:a", encoder].map(OsString::from));
     arguments.extend(extra.into_iter().map(OsString::from));
     arguments.push(output.into());
-    ffmpeg.run(&arguments, info.duration_s, progress, cancel)?;
-    let output_size = std::fs::metadata(output)
-        .map_err(|error| MediaError::io(format!("stat {}", output.display()), error))?
-        .len();
+    let output_size = ffmpeg.run_to_file(input, arguments, info.duration_s, progress, cancel)?;
     Ok(AudioReport {
         encoder: encoder.to_string(),
         input_size: std::fs::metadata(input)
@@ -457,6 +545,30 @@ mod tests {
             damaged[8] ^= 1;
             assert!(exact_flac_to_wav(&damaged).is_err());
         }
+    }
+
+    #[test]
+    fn short_flac_blocks_have_exact_lengths() {
+        for frames in [1, 2, 15, 16, 29, 4095, 4096, 4097, 8194] {
+            for bits in [8, 16, 24] {
+                let input = wav(bits, 2, frames);
+                let (encoded, _) = wav_to_flac(&input).unwrap().unwrap();
+                assert_eq!(&encoded[8..10], &encoded[10..12]);
+                let (decoded, _) = decode_flac(&encoded).unwrap();
+                assert_eq!(decoded, samples(&input).1, "{bits} bits, {frames} frames");
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_or_damaged_flac_is_not_a_shorter_successful_recording() {
+        let original = wav(16, 2, 20_000);
+        let (mut flac, _) = wav_to_flac(&original).unwrap().unwrap();
+        assert!(flac_to_wav(&flac[..flac.len() * 2 / 3]).is_err());
+        assert!(flac_to_wav(&flac[..flac.len() - 3]).is_err());
+        // Alter just the STREAMINFO checksum, leaving the frames intact.
+        flac[26] ^= 1;
+        assert!(flac_to_wav(&flac).is_err());
     }
 
     #[test]

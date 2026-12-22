@@ -1,13 +1,14 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::archive::compare::{check_tree, compare_bytes, compare_restored, SourceComparison};
 use crate::archive::container::{
-    archive_mode, compress_source, decompress_to_writer, CompressOptions, CompressReport,
+    compress_source, CompressOptions, CompressReport, DecodedArchive, DecompressReport, NoProgress,
     ProgressObserver,
 };
 use crate::archive::error::IoContext;
@@ -86,7 +87,7 @@ impl BundleEntry {
         matches!(self.kind, EntryKind::File | EntryKind::Encoded)
     }
 
-    /// Size of the file after extraction.
+    /// Recorded source size. Re-encoding a raster can change its byte length.
     pub fn restored_size(&self) -> u64 {
         self.encoding
             .map(|encoding| encoding.original_size)
@@ -106,7 +107,7 @@ impl BundleManifest {
         self.entries.iter().map(|entry| entry.size).sum()
     }
 
-    /// Total size of all files after extraction.
+    /// Total recorded source size, before any raster re-encoding.
     pub fn restored_size(&self) -> u64 {
         self.entries.iter().map(BundleEntry::restored_size).sum()
     }
@@ -127,6 +128,20 @@ impl BundleManifest {
             .iter()
             .filter(|entry| entry.kind == EntryKind::Directory)
             .count()
+    }
+
+    /// Size of the manifest plus file data, before segment compression.
+    pub fn stream_size(&self) -> u64 {
+        self.entries.iter().fold(9u64, |total, entry| {
+            let extra = if entry.kind == EntryKind::Encoded {
+                ENCODING_LEN
+            } else {
+                0
+            };
+            total
+                .saturating_add((ENTRY_FIXED_LEN + entry.path.len() + extra) as u64)
+                .saturating_add(entry.size)
+        })
     }
 
     /// Serialises the manifest (`JDIR`, version, count, entries).
@@ -181,6 +196,8 @@ impl BundleManifest {
         }
         let mut entries = Vec::with_capacity(count.min(65_536) as usize);
         let mut seen = HashSet::new();
+        let mut total_size = 0u64;
+        let mut source_size = 0u64;
         for _ in 0..count {
             let mut prefix = [0u8; 3];
             reader
@@ -227,6 +244,18 @@ impl BundleManifest {
             } else {
                 None
             };
+            if let Some(format) = encoding {
+                if size == 0 || format.original_size == 0 || !crate::media::valid_encoding(&format)
+                {
+                    return Err(corrupt(&format!("invalid encoding for {path}")));
+                }
+            }
+            total_size = total_size
+                .checked_add(size)
+                .ok_or_else(|| corrupt("size overflow"))?;
+            source_size = source_size
+                .checked_add(encoding.map_or(size, |e| e.original_size))
+                .ok_or_else(|| corrupt("source size overflow"))?;
             if !seen.insert(path.clone()) {
                 return Err(corrupt("duplicate entry path"));
             }
@@ -238,6 +267,24 @@ impl BundleManifest {
                 mtime,
                 encoding,
             });
+        }
+        drop(seen);
+        let files: HashSet<_> = entries
+            .iter()
+            .filter(|e| e.is_file())
+            .map(|e| e.path.as_str())
+            .collect();
+        for entry in &entries {
+            if entry
+                .path
+                .match_indices('/')
+                .any(|(end, _)| files.contains(&entry.path[..end]))
+            {
+                return Err(corrupt(&format!(
+                    "file used as directory in {}",
+                    entry.path
+                )));
+            }
         }
         Ok(Self { entries })
     }
@@ -304,6 +351,7 @@ pub fn scan_directory(root: &Path, exclude: Option<&Path>) -> Result<DirectorySc
             root.display()
         )));
     }
+    let exclude = exclude.filter(|path| path.exists());
     let mut scan = DirectoryScan::default();
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((directory, prefix)) = stack.pop() {
@@ -323,10 +371,36 @@ pub fn scan_directory(root: &Path, exclude: Option<&Path>) -> Result<DirectorySc
             } else {
                 format!("{prefix}/{name}")
             };
+            if relative.len() > MAX_PATH_LEN || scan.manifest.entries.len() >= MAX_ENTRIES as usize
+            {
+                return Err(ArchiveError::InvalidArgument(format!(
+                    "bundle manifest limit exceeded at {}",
+                    path.display()
+                )));
+            }
             let metadata = fs::symlink_metadata(&path)
                 .context(|| format!("cannot stat {}", path.display()))?;
-            let excluded = exclude
-                .is_some_and(|excluded| same_file::is_same_file(&path, excluded).unwrap_or(false));
+            // Only exclude the destination name. A hard link at another
+            // path remains a separate member of the input tree.
+            let excluded = exclude.is_some_and(|output| {
+                output.file_name().is_some_and(|name| {
+                    let child_name = child.file_name();
+                    (name == child_name
+                        || (cfg!(windows)
+                            && name
+                                .to_string_lossy()
+                                .eq_ignore_ascii_case(&child_name.to_string_lossy())))
+                        && same_file::is_same_file(
+                            &directory,
+                            output
+                                .parent()
+                                .filter(|parent| !parent.as_os_str().is_empty())
+                                .unwrap_or(Path::new(".")),
+                        )
+                        .unwrap_or(false)
+                        && same_file::is_same_file(&path, output).unwrap_or(false)
+                })
+            });
             if excluded {
                 continue;
             }
@@ -431,6 +505,17 @@ impl SegmentSource for BundleSource {
                 Some(path) => {
                     let mut file =
                         File::open(path).context(|| format!("cannot open {}", path.display()))?;
+                    if file
+                        .metadata()
+                        .context(|| format!("cannot stat {}", path.display()))?
+                        .len()
+                        != piece.length
+                    {
+                        return Err(ArchiveError::InvalidArgument(format!(
+                            "file changed while packing: {}",
+                            path.display()
+                        )));
+                    }
                     file.seek(SeekFrom::Start(within))
                         .and_then(|_| file.read_exact(target))
                         .map_err(|_| {
@@ -461,6 +546,30 @@ pub struct PackReport {
     pub archive: CompressReport,
 }
 
+pub(crate) fn scan_for_archive(root: &Path, output: &Path) -> Result<DirectoryScan, ArchiveError> {
+    use crate::archive::fsio::{ensure_distinct, ensure_writable_destination};
+    ensure_distinct(root, output)?;
+    ensure_writable_destination(output)?;
+    if output.exists() {
+        let directory =
+            fs::canonicalize(root).context(|| format!("cannot resolve {}", root.display()))?;
+        let file =
+            fs::canonicalize(output).context(|| format!("cannot resolve {}", output.display()))?;
+        if file.starts_with(directory)
+            && !matches!(
+                crate::archive::archive_mode(output),
+                Ok(ContainerMode::DirectoryBundle)
+            )
+        {
+            return Err(ArchiveError::InvalidArgument(format!(
+                "{} would replace a source file. Choose a new archive name or write outside the input directory",
+                output.display()
+            )));
+        }
+    }
+    scan_directory(root, Some(output))
+}
+
 /// Packs the directory `root` into a single `.jan` container (mode `0x03`).
 pub fn pack_directory(
     root: &Path,
@@ -468,7 +577,7 @@ pub fn pack_directory(
     options: &CompressOptions,
     observer: &dyn ProgressObserver,
 ) -> Result<PackReport, ArchiveError> {
-    let scan = scan_directory(root, Some(output))?;
+    let scan = scan_for_archive(root, output)?;
     let source = BundleSource::new(&scan);
     let archive = compress_source(
         &source,
@@ -527,133 +636,284 @@ fn local_path(root: &Path, relative: &str) -> PathBuf {
     path
 }
 
-fn apply_metadata(path: &Path, entry: &BundleEntry) -> Result<(), ArchiveError> {
+fn entry_time(entry: &BundleEntry) -> Result<SystemTime, ArchiveError> {
+    UNIX_EPOCH
+        .checked_add(Duration::from_secs(entry.mtime.max(0) as u64))
+        .ok_or_else(|| ArchiveError::CorruptBundle(format!("invalid timestamp for {}", entry.path)))
+}
+
+fn finish_file(file: &File, entry: &BundleEntry) -> Result<(), ArchiveError> {
+    // Reuse the writable handle. Reopening for read can be expensive on
+    // Windows and a read-only handle may not be allowed to set timestamps.
+    let _ignored = file.set_modified(entry_time(entry)?);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if entry.kind == EntryKind::Directory {
-            (entry.mode & 0o777) | 0o700
-        } else {
-            entry.mode & 0o777
-        };
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-            .context(|| format!("cannot set permissions on {}", path.display()))?;
-    }
-    let time = if entry.mtime >= 0 {
-        UNIX_EPOCH + Duration::from_secs(entry.mtime as u64)
-    } else {
-        SystemTime::UNIX_EPOCH
-    };
-    if entry.is_file() || cfg!(unix) {
-        if let Ok(file) = File::options().read(true).open(path) {
-            let _ignored = file.set_modified(time);
-        }
+        file.set_permissions(fs::Permissions::from_mode(entry.mode & 0o777))
+            .context(|| format!("cannot set permissions on {}", entry.path))?;
     }
     Ok(())
 }
 
-fn extract_stream(
-    reader: &mut impl Read,
-    root: &Path,
-) -> Result<(BundleManifest, u64), ArchiveError> {
+#[cfg(unix)]
+fn finish_directory(path: &Path, entry: &BundleEntry) -> Result<(), ArchiveError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = (entry.mode & 0o777) | 0o700;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .context(|| format!("cannot set permissions on {}", path.display()))?;
+    if let Ok(directory) = File::open(path) {
+        let _ignored = directory.set_modified(entry_time(entry)?);
+    }
+    Ok(())
+}
+
+fn read_manifest(reader: &mut DecodedArchive<'_>) -> Result<BundleManifest, ArchiveError> {
+    if reader.mode() != ContainerMode::DirectoryBundle {
+        return Err(ArchiveError::WrongContainerKind {
+            expected: "directory-bundle",
+            found: "single-file",
+        });
+    }
     let manifest = BundleManifest::read_from(reader)?;
+    if manifest.data_size() != reader.remaining() {
+        return Err(ArchiveError::CorruptBundle(
+            "manifest payload sizes do not match the decoded stream".into(),
+        ));
+    }
+    Ok(manifest)
+}
+
+fn restore_entry(reader: &mut impl Read, entry: &BundleEntry) -> Result<Vec<u8>, ArchiveError> {
+    let encoding = entry
+        .encoding
+        .ok_or_else(|| ArchiveError::CorruptBundle(format!("{} has no encoding", entry.path)))?;
+    let mut data = Vec::new();
+    reader
+        .take(entry.size)
+        .read_to_end(&mut data)
+        .context(|| format!("cannot read data for {}", entry.path))?;
+    if data.len() as u64 != entry.size {
+        return Err(ArchiveError::CorruptBundle(format!(
+            "data for {} is truncated",
+            entry.path
+        )));
+    }
+    let restored = crate::media::restore_bundle_entry(&encoding, &data)
+        .map_err(|error| ArchiveError::CorruptBundle(format!("{}: {error}", entry.path)))?;
+    if encoding.codec == crate::media::ENCODING_FLAC_WAV
+        && restored.len() as u64 != encoding.original_size
+    {
+        return Err(ArchiveError::CorruptBundle(format!(
+            "WAV size mismatch for {}",
+            entry.path
+        )));
+    }
+    Ok(restored)
+}
+
+enum Target<'a> {
+    Extract(&'a Path),
+    Verify,
+    Compare { source: &'a Path, archive: &'a Path },
+}
+
+struct WalkResult {
+    manifest: BundleManifest,
+    restored_size: u64,
+    comparison: Option<SourceComparison>,
+}
+
+/// All three operations restore the same stream. Only extraction writes files.
+fn walk_bundle(
+    reader: &mut DecodedArchive<'_>,
+    target: Target<'_>,
+) -> Result<WalkResult, ArchiveError> {
+    let manifest = read_manifest(reader)?;
+    let (root, source, comparison) = match target {
+        Target::Extract(root) => (Some(root), None, None),
+        Target::Verify => (None, None, None),
+        Target::Compare { source, archive } => (
+            None,
+            Some(source),
+            Some(check_tree(&manifest, source, archive)?),
+        ),
+    };
+    let mut restored_size = 0u64;
+    let mut created = HashSet::new();
     for entry in &manifest.entries {
-        let path = local_path(root, &entry.path);
         if !Path::new(&entry.path)
             .components()
-            .all(|component| matches!(component, Component::Normal(_)))
+            .all(|c| matches!(c, Component::Normal(_)))
         {
             return Err(ArchiveError::UnsafeBundlePath(entry.path.clone()));
         }
-        match entry.kind {
-            EntryKind::Directory => {
+        let path = root.map(|base| local_path(base, &entry.path));
+        if entry.kind == EntryKind::Directory {
+            if let Some(path) = path {
                 fs::create_dir_all(&path)
                     .context(|| format!("cannot create {}", path.display()))?;
+                created.insert(entry.path.as_str());
             }
-            EntryKind::Encoded => {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)
-                        .context(|| format!("cannot create {}", parent.display()))?;
+            continue;
+        }
+
+        let mut output = if let Some(path) = &path {
+            if let Some((parent, _)) = entry.path.rsplit_once('/') {
+                if created.insert(parent) {
+                    let directory = path
+                        .parent()
+                        .ok_or_else(|| ArchiveError::UnsafeBundlePath(entry.path.clone()))?;
+                    fs::create_dir_all(directory)
+                        .context(|| format!("cannot create {}", directory.display()))?;
                 }
-                let encoding = entry.encoding.ok_or_else(|| {
-                    ArchiveError::CorruptBundle(format!("{} has no encoding", entry.path))
-                })?;
-                let size = usize::try_from(entry.size)
-                    .map_err(|_| ArchiveError::CorruptBundle("encoded entry too large".into()))?;
-                let mut data = Vec::new();
-                data.try_reserve_exact(size)
-                    .map_err(|_| ArchiveError::CorruptBundle("encoded entry too large".into()))?;
-                reader
-                    .take(entry.size)
-                    .read_to_end(&mut data)
-                    .context(|| format!("cannot read data for {}", entry.path))?;
-                if data.len() as u64 != entry.size {
-                    return Err(ArchiveError::CorruptBundle(format!(
-                        "data for {} is truncated",
-                        entry.path
-                    )));
-                }
-                let restored =
-                    crate::media::restore_bundle_entry(&encoding, &data).map_err(|error| {
-                        ArchiveError::CorruptBundle(format!("{}: {error}", entry.path))
-                    })?;
-                drop(data);
-                let mut file = File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                    .context(|| format!("cannot create {}", path.display()))?;
-                file.write_all(&restored)
-                    .context(|| format!("cannot write {}", path.display()))?;
-                drop(file);
-                apply_metadata(&path, entry)?;
             }
-            EntryKind::File => {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)
-                        .context(|| format!("cannot create {}", parent.display()))?;
-                }
-                let file = File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                    .context(|| format!("cannot create {}", path.display()))?;
-                let mut writer = BufWriter::with_capacity(1 << 20, file);
-                let copied = std::io::copy(&mut reader.take(entry.size), &mut writer)
-                    .context(|| format!("cannot write {}", path.display()))?;
-                if copied != entry.size {
-                    return Err(ArchiveError::CorruptBundle(format!(
-                        "data for {} is truncated",
-                        entry.path
-                    )));
-                }
-                writer
-                    .flush()
-                    .context(|| format!("cannot write {}", path.display()))?;
-                apply_metadata(&path, entry)?;
+            let file = File::options()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .context(|| format!("cannot create {}", path.display()))?;
+            Some(BufWriter::with_capacity(64 * 1024, file))
+        } else {
+            None
+        };
+        let mut discard = std::io::sink();
+        let writer: &mut dyn Write = match &mut output {
+            Some(file) => file,
+            None => &mut discard,
+        };
+        let copied = if entry.kind == EntryKind::Encoded {
+            let bytes = restore_entry(reader, entry)?;
+            if let Some(source) = source {
+                compare_restored(entry, &local_path(source, &entry.path), &bytes)?;
             }
+            writer
+                .write_all(&bytes)
+                .context(|| format!("cannot write {}", entry.path))?;
+            bytes.len() as u64
+        } else if let Some(source) = source {
+            compare_bytes(reader, &local_path(source, &entry.path), entry.size)?;
+            entry.size
+        } else {
+            let count = std::io::copy(&mut reader.take(entry.size), writer)
+                .context(|| format!("cannot restore {}", entry.path))?;
+            if count != entry.size {
+                return Err(ArchiveError::CorruptBundle(format!(
+                    "data for {} is truncated",
+                    entry.path
+                )));
+            }
+            count
+        };
+        restored_size = restored_size
+            .checked_add(copied)
+            .ok_or_else(|| ArchiveError::CorruptBundle("restored size overflow".into()))?;
+        writer
+            .flush()
+            .context(|| format!("cannot flush {}", entry.path))?;
+        if let Some(file) = output {
+            finish_file(file.get_ref(), entry)?;
         }
     }
-    let mut trailing = [0u8; 1];
-    if reader
-        .read(&mut trailing)
-        .context(|| "cannot read bundle".to_string())?
-        != 0
-    {
-        return Err(ArchiveError::CorruptBundle(
-            "trailing data after the last entry".into(),
-        ));
+
+    #[cfg(unix)]
+    if let Some(root) = root {
+        for entry in manifest
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| e.kind == EntryKind::Directory)
+        {
+            finish_directory(&local_path(root, &entry.path), entry)?;
+        }
     }
-    for entry in manifest
-        .entries
-        .iter()
-        .rev()
-        .filter(|entry| entry.kind == EntryKind::Directory)
-    {
-        apply_metadata(&local_path(root, &entry.path), entry)?;
+    Ok(WalkResult {
+        manifest,
+        restored_size,
+        comparison,
+    })
+}
+
+/// Successful integrity check, including reconstruction of any encoded files.
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyReport {
+    pub ok: bool,
+    #[serde(flatten)]
+    pub archive: DecompressReport,
+    pub files: usize,
+    pub directories: usize,
+    pub encoded_files: usize,
+    pub restored_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<SourceComparison>,
+}
+
+/// Decode and verify the whole archive without creating an output file or tree.
+pub fn verify_archive(
+    archive: &Path,
+    threads: usize,
+    observer: &dyn ProgressObserver,
+) -> Result<VerifyReport, ArchiveError> {
+    verify(archive, None, threads, observer)
+}
+
+/// Verify a file or bundle against its source. Raster entries stored as
+/// pixels are compared by decoded sample values. All other files are exact.
+pub fn verify_against(
+    archive: &Path,
+    source: &Path,
+    threads: usize,
+    observer: &dyn ProgressObserver,
+) -> Result<VerifyReport, ArchiveError> {
+    verify(archive, Some(source), threads, observer)
+}
+
+fn verify(
+    archive: &Path,
+    source: Option<&Path>,
+    threads: usize,
+    observer: &dyn ProgressObserver,
+) -> Result<VerifyReport, ArchiveError> {
+    let mut reader = DecodedArchive::open(archive, threads, observer)?;
+    if reader.mode() == ContainerMode::DirectoryBundle {
+        let target = source.map_or(Target::Verify, |source| Target::Compare { source, archive });
+        let result = reader.read_with(|stream| walk_bundle(stream, target))?;
+        return Ok(VerifyReport {
+            ok: true,
+            archive: reader.report(),
+            files: result.manifest.file_count(),
+            directories: result.manifest.directory_count(),
+            encoded_files: result.manifest.encoded_count(),
+            restored_bytes: result.restored_size,
+            comparison: result.comparison,
+        });
     }
-    let size = manifest.restored_size();
-    Ok((manifest, size))
+
+    let size = reader.remaining();
+    let comparison = if let Some(source) = source {
+        if !source.is_file() {
+            return Err(ArchiveError::InvalidArgument(format!(
+                "expected a regular file: {}",
+                source.display()
+            )));
+        }
+        reader.read_with(|stream| compare_bytes(stream, source, size))?;
+        Some(SourceComparison {
+            byte_exact_files: 1,
+            ..SourceComparison::default()
+        })
+    } else {
+        reader.copy_to(&mut std::io::sink())?;
+        None
+    };
+    Ok(VerifyReport {
+        ok: true,
+        archive: reader.report(),
+        files: 1,
+        directories: 0,
+        encoded_files: 0,
+        restored_bytes: size,
+        comparison,
+    })
 }
 
 /// Restores a directory bundle into `destination` (which must not exist or be empty).
@@ -666,7 +926,8 @@ pub fn unpack_directory(
     threads: usize,
     observer: &dyn ProgressObserver,
 ) -> Result<UnpackReport, ArchiveError> {
-    if archive_mode(archive)? != ContainerMode::DirectoryBundle {
+    let mut reader = DecodedArchive::open(archive, threads, observer)?;
+    if reader.mode() != ContainerMode::DirectoryBundle {
         return Err(ArchiveError::WrongContainerKind {
             expected: "directory-bundle",
             found: "single-file",
@@ -682,21 +943,11 @@ pub fn unpack_directory(
         .prefix(".janus-unpack-")
         .tempdir_in(&parent)
         .context(|| format!("cannot create staging directory in {}", parent.display()))?;
-    let stream_path = staging.path().join("stream.bin");
     let tree = staging.path().join("tree");
     fs::create_dir(&tree).context(|| format!("cannot create {}", tree.display()))?;
-
-    {
-        let file = File::create(&stream_path)
-            .context(|| format!("cannot create {}", stream_path.display()))?;
-        let mut writer = BufWriter::with_capacity(1 << 20, file);
-        decompress_to_writer(archive, &mut writer, threads, observer)?;
-    }
-    let file =
-        File::open(&stream_path).context(|| format!("cannot open {}", stream_path.display()))?;
-    let (manifest, data_bytes) =
-        extract_stream(&mut BufReader::with_capacity(1 << 20, file), &tree)?;
-    fs::remove_file(&stream_path).context(|| format!("cannot remove {}", stream_path.display()))?;
+    let result = reader.read_with(|stream| walk_bundle(stream, Target::Extract(&tree)))?;
+    let manifest = result.manifest;
+    let data_bytes = result.restored_size;
 
     if existing_empty {
         fs::remove_dir(destination)
@@ -712,37 +963,16 @@ pub fn unpack_directory(
     })
 }
 
-/// Lists the entries of a directory bundle without extracting files.
+/// Read only the segments containing the manifest. Use [`verify_archive`] to
+/// check payloads that follow it.
 pub fn list_bundle(archive: &Path) -> Result<BundleManifest, ArchiveError> {
-    if archive_mode(archive)? != ContainerMode::DirectoryBundle {
-        return Err(ArchiveError::WrongContainerKind {
-            expected: "directory-bundle",
-            found: "single-file",
-        });
-    }
-    let directory =
-        tempfile::tempdir().context(|| "cannot create temporary directory".to_string())?;
-    let stream_path = directory.path().join("stream.bin");
-    {
-        let file = File::create(&stream_path)
-            .context(|| format!("cannot create {}", stream_path.display()))?;
-        let mut writer = BufWriter::new(file);
-        decompress_to_writer(
-            archive,
-            &mut writer,
-            0,
-            &crate::archive::container::NoProgress,
-        )?;
-    }
-    let file =
-        File::open(&stream_path).context(|| format!("cannot open {}", stream_path.display()))?;
-    BundleManifest::read_from(&mut BufReader::new(file))
+    let mut reader = DecodedArchive::open(archive, 1, &NoProgress)?;
+    reader.read_with(read_manifest)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive::container::NoProgress;
 
     #[test]
     fn rejects_unsafe_paths() {
@@ -787,6 +1017,7 @@ mod tests {
             ],
         };
         let bytes = manifest.to_bytes();
+        assert_eq!(manifest.stream_size(), bytes.len() as u64 + 42);
         assert_eq!(
             BundleManifest::read_from(&mut bytes.as_slice()).unwrap(),
             manifest
@@ -794,6 +1025,21 @@ mod tests {
         for cut in 0..bytes.len() {
             assert!(BundleManifest::read_from(&mut &bytes[..cut]).is_err());
         }
+    }
+
+    #[test]
+    fn exclude_only_the_archive_path_even_for_same_named_hard_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("assets.jan");
+        fs::write(&archive, b"old contents").unwrap();
+        let sub = temp.path().join("snapshots");
+        fs::create_dir(&sub).unwrap();
+        let link = sub.join("assets.jan");
+        if fs::hard_link(&archive, &link).is_err() {
+            return; // Some temporary filesystems do not support hard links.
+        }
+        let scan = scan_directory(temp.path(), Some(&archive)).unwrap();
+        assert_eq!(scan.files, [link]);
     }
 
     #[test]
@@ -813,6 +1059,99 @@ mod tests {
     }
 
     #[test]
+    fn listing_stops_after_a_multisegment_manifest_but_verification_checks_the_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("input");
+        fs::create_dir(&input).unwrap();
+        for i in 0..5 {
+            fs::write(input.join(format!("level-{i}.txt")), vec![b'a' + i; 120]).unwrap();
+        }
+        let output = tmp.path().join("project.jan");
+        let options = CompressOptions {
+            segment_size: 48,
+            ..Default::default()
+        };
+        let report = pack_directory(&input, &output, &options, &NoProgress).unwrap();
+        let manifest = list_bundle(&output).unwrap();
+        assert!(manifest.to_bytes().len() > options.segment_size);
+        assert_eq!(manifest.file_count(), 5);
+        let count = report.archive.segments.len();
+        let checked = verify_archive(&output, 3, &NoProgress).unwrap();
+        assert_eq!(checked.archive.segment_count, count);
+        assert_eq!(checked.restored_bytes, 600);
+        let mut bytes = fs::read(&output).unwrap();
+        // Change just the last stored CRC. All sizes and paths are intact.
+        bytes[crate::archive::format::HEADER_LEN
+            + count * crate::archive::format::DESCRIPTOR_LEN
+            - 1] ^= 1;
+        fs::write(&output, bytes).unwrap();
+        assert_eq!(list_bundle(&output).unwrap(), manifest);
+        for threads in [1, 3] {
+            assert!(matches!(verify_archive(&output, threads, &NoProgress),
+                 Err(ArchiveError::CrcMismatch { segment }) if segment == count));
+            let dest = tmp.path().join("unpacked");
+            assert!(unpack_directory(&output, &dest, threads, &NoProgress).is_err());
+            assert!(!dest.exists());
+        }
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn verification_rejects_bad_encoded_data_even_when_outer_crc_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("bad-media.jan");
+        let mut manifest = BundleManifest {
+            entries: vec![BundleEntry {
+                path: "sprite.png".into(),
+                kind: EntryKind::Encoded,
+                mode: 0o644,
+                mtime: 0,
+                size: 5,
+                encoding: Some(EntryEncoding {
+                    codec: crate::media::ENCODING_JPIX,
+                    layout: 4,
+                    restore: 1,
+                    original_size: 100,
+                }),
+            }],
+        };
+        let write = |m: &BundleManifest| {
+            let mut stream = m.to_bytes();
+            stream.extend_from_slice(b"wrong");
+            compress_source(
+                &crate::archive::source::MemorySource::new(&stream),
+                Path::new(""),
+                ContainerMode::DirectoryBundle,
+                &output,
+                &CompressOptions::default(),
+                &NoProgress,
+            )
+            .unwrap();
+        };
+        write(&manifest);
+        assert!(list_bundle(&output).is_ok());
+        let err = verify_archive(&output, 1, &NoProgress).unwrap_err();
+        assert!(err.to_string().contains("sprite.png"));
+        manifest.entries[0].size += 1;
+        write(&manifest);
+        assert!(list_bundle(&output).is_err());
+        assert!(verify_archive(&output, 1, &NoProgress).is_err());
+    }
+
+    #[test]
+    fn empty_bundle_is_verifiable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("empty.jan");
+        pack_directory(tmp.path(), &path, &CompressOptions::default(), &NoProgress).unwrap();
+        let report = verify_archive(&path, 4, &NoProgress).unwrap();
+        assert_eq!(
+            (report.files, report.directories, report.restored_bytes),
+            (0, 0, 0)
+        );
+        unpack_directory(&path, &tmp.path().join("restored"), 4, &NoProgress).unwrap();
+    }
+
+    #[test]
     fn pack_and_unpack_round_trip() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("src");
@@ -825,6 +1164,13 @@ mod tests {
         )
         .unwrap();
         fs::write(source.join("nested/deeper/zero.dat"), b"").unwrap();
+        let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::options()
+            .write(true)
+            .open(source.join("top.txt"))
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
         let archive = root.path().join("bundle.jan");
         let options = CompressOptions {
             segment_size: 16 * 1024,
@@ -848,6 +1194,13 @@ mod tests {
             );
         }
         assert!(restored.join("empty").is_dir());
+        assert_eq!(
+            fs::metadata(restored.join("top.txt"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            modified
+        );
         assert!(unpack_directory(&archive, &restored, 1, &NoProgress).is_err());
         let leftovers: Vec<_> = fs::read_dir(root.path())
             .unwrap()

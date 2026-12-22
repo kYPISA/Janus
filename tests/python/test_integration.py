@@ -23,6 +23,7 @@ LIB.janus_compress_file.restype = ctypes.c_int
 LIB.janus_decompress_file.argtypes = [ctypes.c_char_p] * 3
 LIB.janus_decompress_file.restype = ctypes.c_int
 LIB.janus_last_error.restype = ctypes.c_char_p
+LIB.janus_version_string.restype = ctypes.c_char_p
 
 
 def varint(value):
@@ -194,6 +195,32 @@ class Integration(unittest.TestCase):
         else:
             self.run_cli("c", source, alias, ok=False)
             self.assertEqual(source.read_bytes(), b"keep")
+
+    def test_directory_api_with_utf8_paths_and_reports(self):
+        source = self.root / "level 01 ★"
+        (source / "empty").mkdir(parents=True)
+        member = source / "map 🗺.txt"
+        member.write_bytes(b"example")
+        packed = self.root / "archive ✓.jan"
+        dest = self.root / "restored ↩"
+        report = self.root / "report Δ.json"
+        src, dst, arc, log = map(os.fsencode, [source, dest, packed, report])
+
+        self.assertIn(b"Janus Engine", LIB.janus_version_string())
+        self.assertEqual(LIB.janus_compress_file(src, arc, os.fsencode(member), 1), 0)
+        self.assertTrue(LIB.janus_last_error())
+        self.assertEqual(member.read_bytes(), b"example")
+        self.assertEqual(LIB.janus_compress_file(src, arc, arc, 1), 0)
+        self.assertEqual(LIB.janus_compress_file(src, arc, log, 17), 0)
+        self.assertFalse(packed.exists())
+
+        self.assertEqual(LIB.janus_compress_file(src, arc, log, 2), 1, LIB.janus_last_error())
+        self.assertEqual(LIB.janus_last_error(), b"")
+        self.assertEqual(json.loads(report.read_bytes())["mode"], "compress")
+        self.assertEqual(LIB.janus_decompress_file(arc, dst, log), 1, LIB.janus_last_error())
+        self.assertEqual(json.loads(report.read_bytes())["mode"], "decompress")
+        self.assertTrue((dest / "empty").is_dir())
+        self.assertEqual((dest / member.name).read_bytes(), b"example")
 
     def test_shared_api_and_threads(self):
         self.assertEqual(LIB.janus_compress_file(None, b"unused", None, 0), 0)

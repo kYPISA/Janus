@@ -1,6 +1,4 @@
-use super::encoder::{
-    is_identifier_byte, is_quote_byte, NotationConfig, NotationEncoder, VocabularySet,
-};
+use super::encoder::{is_identifier_byte, is_quote_byte, NotationConfig, NotationEncoder};
 use super::token::{is_escape_byte, MAX_ADAPTIVE_TOKENS};
 use super::{NotationDecoder, NotationError};
 
@@ -13,41 +11,16 @@ pub struct EncodedSegment {
     pub vocab: Vec<u8>,
 }
 
-struct SegmentWriter<'vocab> {
-    encoder: NotationEncoder,
-    vocabulary: &'vocab VocabularySet,
-    gap: Vec<u8>,
-    gap_dirty: bool,
-}
-
-impl SegmentWriter<'_> {
-    fn flush_gap(&mut self) -> Result<(), NotationError> {
-        if self.gap.is_empty() {
-            return Ok(());
-        }
-        let as_literal =
-            self.gap_dirty || (self.gap.len() >= 2 && self.vocabulary.contains(&self.gap));
-        if as_literal {
-            self.encoder.feed_literal_string(&self.gap)?;
-        } else {
-            self.encoder.feed_raw_bytes(&self.gap)?;
-        }
-        self.gap.clear();
-        self.gap_dirty = false;
-        Ok(())
+fn emit_gap(encoder: &mut NotationEncoder, gap: &[u8]) -> Result<(), NotationError> {
+    if gap.is_empty() {
+        return Ok(());
     }
-
-    fn matches_vocabulary(&self, token: &[u8]) -> bool {
-        (4..=16).contains(&token.len()) && self.vocabulary.contains(token)
-    }
-
-    fn emit_vocabulary_token(&mut self, token: &[u8]) -> Result<bool, NotationError> {
-        if !self.matches_vocabulary(token) {
-            return Ok(false);
-        }
-        self.flush_gap()?;
-        self.encoder.feed_literal_string(token)?;
-        Ok(true)
+    if gap.iter().any(|&b| is_quote_byte(b) || is_escape_byte(b))
+        || ((4..=16).contains(&gap.len()) && encoder.is_vocabulary_token(gap))
+    {
+        encoder.feed_literal_string(gap)
+    } else {
+        encoder.feed_raw_bytes(gap)
     }
 }
 
@@ -69,67 +42,44 @@ fn encode_segment_inner(data: &[u8]) -> Result<Option<EncodedSegment>, NotationE
     };
     let mut encoder = NotationEncoder::new(config)?;
     encoder.feed_data(data)?;
-    let vocabulary = VocabularySet::from_data(data);
-    let mut writer = SegmentWriter {
-        encoder,
-        vocabulary: &vocabulary,
-        gap: Vec::new(),
-        gap_dirty: false,
-    };
-
+    let mut gap_start = 0;
     let mut position = 0;
     while position < data.len() {
         let current = data[position];
-        if is_quote_byte(current) {
-            let mut end = position + 1;
-            while end < data.len() && data[end] != current {
-                end += 1;
-            }
-            let content = &data[position + 1..end];
-            if end < data.len() && writer.matches_vocabulary(content) {
-                writer.gap.push(current);
-                writer.gap_dirty = true;
-                writer.flush_gap()?;
-                writer.encoder.feed_literal_string(content)?;
-                position = end;
+        let (start, end) = if is_quote_byte(current) {
+            let start = position + 1;
+            // Vocabulary entries are at most 16 bytes, so a farther closing
+            // quote cannot yield a match here.
+            let lookahead = &data[start..data.len().min(start + 17)];
+            let Some(length) = lookahead.iter().position(|&b| b == current) else {
+                position += 1;
                 continue;
-            }
-            writer.gap.push(current);
-            writer.gap_dirty = true;
-            position += 1;
-            continue;
-        }
-        if is_identifier_byte(current) {
+            };
+            (start, start + length)
+        } else if is_identifier_byte(current) {
             let start = position;
             while position < data.len() && is_identifier_byte(data[position]) {
                 position += 1;
             }
-            let token = &data[start..position];
-            if !writer.emit_vocabulary_token(token)? {
-                writer.gap.extend_from_slice(token);
-                if token.iter().any(|&byte| is_escape_byte(byte)) {
-                    writer.gap_dirty = true;
-                }
-            }
+            (start, position)
+        } else {
+            position += 1;
             continue;
+        };
+        let token = &data[start..end];
+        if (4..=16).contains(&token.len()) && encoder.is_vocabulary_token(token) {
+            emit_gap(&mut encoder, &data[gap_start..start])?;
+            encoder.feed_literal_string(token)?;
+            gap_start = end;
+            position = end;
+        } else if is_quote_byte(current) {
+            position += 1;
         }
-        writer.gap.push(current);
-        if is_escape_byte(current) {
-            writer.gap_dirty = true;
-        }
-        position += 1;
     }
-    writer.flush_gap()?;
-
-    let mut encoder = writer.encoder;
+    emit_gap(&mut encoder, &data[gap_start..])?;
     encoder.finalize();
-    if encoder.encoded_data().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(EncodedSegment {
-        body: encoder.encoded_data().to_vec(),
-        vocab: encoder.vocab_header().to_vec(),
-    }))
+    let (body, vocab) = encoder.into_parts();
+    Ok((!body.is_empty()).then_some(EncodedSegment { body, vocab }))
 }
 
 /// Decodes a notation body with its vocabulary header, bounded by `max_output` bytes.

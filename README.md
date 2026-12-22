@@ -1,146 +1,137 @@
-# Janus Engine (Rust)
+# Janus
 
-Adaptive compressor: Brotli / LZMA backends, RLE / Delta / Janus Notation prefilters,
-`.jan` container v3. Rust rewrite of Janus 0.2, archive-compatible with it in both
-directions. Can also pack a whole folder into one file and restore it.
+**Archive a game project and verify it against the original.** Janus is a
+command-line tool that packs a folder into one `.jan` file. Keep regular
+files byte for byte, or let Janus compress eligible textures as pixels and
+PCM audio as samples. Verify either archive against the source folder
+without extracting a second copy.
 
-**New in 0.3: media is compressed at the pixel / sample level, not as bytes.**
-Images are coded from their pixels (own JPIX predictor codec or WebP lossless,
-whichever is smaller), PCM audio from its samples (FLAC), video and lossy formats are
-re-encoded with modern codecs (H.265, AV1, AVIF, Opus) and checked with PSNR / SSIM.
-On real content this is 20–66 % smaller than 0.2 losslessly, and 71–77 % smaller for
-video at PSNR ≈ 41.5 dB (see [`benchmarks/MEDIA.md`](benchmarks/MEDIA.md)).
+[Releases](https://github.com/kYPISA/Janus/releases) · [Quick start](docs/QUICKSTART.md) · [CLI guide](docs/CLI.md) · [Benchmarks](benchmarks/RESULTS.md) · [What's new](CHANGELOG.md)
 
-## Build
+```console
+$ janus plan assets --media lossless --summary
+Pack preview (lossless)  26 files, 8 directories, 1.81 MB input
+bytes       20 files      924.66 KB
+pixels       6 files      925.38 KB
 
-Requires Rust (https://rustup.rs).
+$ janus pack assets -o textures.jan --media lossless --fast
+[Janus Engine] textures.jan (lossless profile): 26 files, 1.81 MB -> 409.90 KB (77.8% smaller) in 0.1 s
 
-| OS | Command | Result |
-|----|---------|--------|
-| Windows | `build.bat` | `build\janus.exe`, `build\janus.dll`, `build\janus.lib`, `build\janus_lib.h` |
-| Linux / macOS | `./build.sh` | `build/janus`, `build/libjanus.so` (`.dylib`), `build/janus_lib.h` |
-
-Both scripts run `cargo build --release`, create `build/` and copy the fresh binaries there.
-
-## Usage
-
-```
-janus -c <file_or_folder> [output] [--log log.json] [--threads N] [--trial] [--quiet]
-janus -d <archive> [output]        [--log log.json] [--threads N] [--quiet]
-
-janus pack   <folder> [-o out.jan] [--threads N] [--trial] [--log log.json]
-janus unpack <archive> [-o folder]
-janus list   <archive> [--json]
-janus inspect <archive> [--json]
-
-janus pack <folder> --media lossless|balanced|small     (media-aware folder archive)
-
-janus media probe <file> [--json]
-janus media image <in> -o <out> [--target webp-lossless|webp|jpeg|avif|jxl|png] [--quality 0-100] [--compare]
-janus media audio <in> -o <out> [--codec flac|opus|aac|mp3] [--kbps N]
-janus media video <in> -o <out> [--codec h264|h265|av1|vp9] [--crf N] [--speed fast|medium|slow]
-                                 [--max-height N] [--reencode-audio] [--measure]
-janus media batch <in-folder> <out-folder> [--profile lossless|balanced|small] [--report r.json] [--bundle]
-
-janus --raw-brotli [-d] <in> <out>     (debug / benchmark, as in 0.2)
-janus --raw-lzma   [-d] <in> <out>
+$ janus verify textures.jan --against assets
+Source matches: 20 byte-exact, 6 pixel-exact, 0 skipped links or special files
 ```
 
-* Default output: `<input>.jan` for compression, `<input>.unjan` for `-d`;
-  `unpack` defaults to the archive name without `.jan`.
-* `-d` detects the archive kind: a single-file archive becomes a file,
-  a folder bundle becomes a folder.
-* Exit code 0 on success, 1 on any error. Output is written atomically: on failure
-  the old destination is untouched and no temporary files remain.
+An excerpt from the generated demo. Its repeating overlays compress especially
+well. Run `python -B benchmarks/demo.py` in an extracted 0.4.0 package to try
+both modes in a temporary folder. Python 3.10+ is the only demo dependency.
+It works offline.
 
-## Folder bundles
+## Try it on your project
 
-`janus pack photos` → `photos.jan`; `janus unpack photos.jan -o photos_restored`.
+Extract the ZIP for Windows x64, Linux x86-64 (glibc) or macOS 11+ (Intel
+and Apple silicon). Open a terminal there. Use `.\janus.exe` in PowerShell
+or `./janus` on Linux and macOS in place of `janus` below. The commands
+in this guide require 0.4.0. If an earlier version is the latest published
+release, [build from source](#build-from-source).
 
-* Stream layout: `JDIR` manifest (kind, `/`-separated relative path, size, permissions, mtime)
-  followed by file contents in manifest order; the stream is compressed by the normal
-  segment pipeline (parallel, CRC per segment), so many small files compress together.
-* Restored: files, empty folders, permissions (Unix), modification times.
-* Skipped with a warning: symlinks and special files.
-* Safety on unpack: paths with `..`, absolute paths, drive letters and backslashes are rejected;
-  the tree is built in a hidden staging folder next to the destination and renamed into place
-  only after every byte was verified; the destination must not exist or be empty.
-* Limits: up to 65535 segments × 16 MiB per archive (same as the container format), 8 GiB total.
+```sh
+janus pack assets -o backup.jan --fast
+janus verify backup.jan --against assets
+janus unpack backup.jan -o restored
+```
 
-## Media: pixel- and sample-level compression
+Use a new or empty destination. Plain `pack` preserves regular file bytes
+and empty directories. Links and special files are skipped with a warning.
+Keep the source until you have checked the restored project.
 
-Byte-level compressors cannot shrink a PNG, a WAV or an MP4 much: the redundancy is in
-the pixels and samples, hidden behind the file format's own entropy coding. Janus 0.3
-decodes media and compresses the signal itself.
+| Goal | Command | What can change |
+|---|---|---|
+| Iterate quickly | `janus pack assets --fast` | Compression effort only |
+| Spend more time on size | `janus pack assets --trial` | Compression effort only |
+| Preview texture and audio candidates | `janus plan assets --media lossless` | Nothing is written |
+| Compress decoded textures | `janus pack assets --media lossless` | Image bytes and metadata can change. Decoded pixels match |
+| Make smaller distribution copies | `janus pack assets --media small` | Quality, formats and paths can change. Check engine references |
+| See the directory tree | `janus list backup.jan` | Only reads through the manifest |
+| Test a download | `janus verify backup.jan` | Reads all segments and decodes embedded media |
 
-| Media | Lossless (`--media lossless`, exact) | `balanced` | `small` |
-|---|---|---|---|
-| PNG / BMP / TIFF / TGA / PNM / QOI | pixels → JPIX or WebP lossless (smaller wins) | same | AVIF q55 (WebP q80 with alpha) |
-| JPEG | kept | AVIF q75 | AVIF q55 |
-| WAV (8/16/24-bit PCM) | samples → FLAC, restored **byte for byte** | FLAC | Opus 96k |
-| MP3 / AAC / Ogg / FLAC | kept | kept | Opus 96k |
-| Video | kept (segments stored, no wasted CPU) | H.265 CRF 23 | AV1 CRF 38 + Opus 96k |
+**For backups, omit `--media`.** The `lossless` profile reconstructs eligible
+images in the original format. A re-encoded PNG can have a different hash.
+Supported PCM WAV files keep their original headers, samples and trailing
+data. The optional `balanced` and `small` profiles may use FFmpeg. They
+are intended for copies you can inspect before shipping.
 
-* **JPIX** (`src/media/pixel.rs`): planar split, reversible green subtraction, per-plane best
-  predictor (zero / left / up / average / MED / Paeth), zig-zag residuals, then LZMA or
-  Brotli; 8 and 16 bits per sample, CRC32 of the pixels. It wins on grayscale and
-  synthetic images, WebP lossless usually wins on photos; Janus tries both per image.
-* **Exactness.** `pack --media lossless` + `unpack` gives back every file under its original
-  name and format. WAV files are byte-identical (header and trailer are stored, CRC-checked).
-  Raster images have identical pixels, but the file is re-encoded, so bytes and metadata
-  chunks (ICC, EXIF, text) differ. JPEG, GIF, animated PNG and lossy audio are never touched.
-* **Guard.** Each pixel/sample encoding is compared with a fast byte-level pass of the
-  original and dropped if it is not smaller; segments that look already compressed
-  (entropy > 7.97 bit/byte) are stored instead of spending minutes in LZMA.
-* **Lossy profiles** (`balanced`, `small`, `media batch`) produce new files (`.webp`,
-  `.avif`, `.flac`, `.opus`, `.mp4`); a result is kept only if it is at least 5 % smaller,
-  otherwise the original is copied. Video uses `-fps_mode passthrough`, so every source
-  frame is kept; `--measure` reports PSNR / SSIM against the source, aligned frame by frame.
-* **Scheduling** (`media batch`): videos run one by one on their own lane (each ffmpeg encode
-  is multi-threaded), images and audio are encoded in parallel on the remaining cores.
-  Outputs are written atomically; on an error the original is copied and the error is
-  recorded in the JSON report.
-* **Native vs ffmpeg.** JPIX, WebP, PNG, JPEG, FLAC encode/decode and image PSNR/SSIM are
-  native Rust. Video, Opus/AAC/MP3, AVIF and JPEG XL use an `ffmpeg` / `ffprobe` executable
-  from `PATH` (or `JANUS_FFMPEG` / `JANUS_FFPROBE`); without it lossless mode still works.
+## How fast is it?
 
-## How the codec is chosen (same as 0.2)
+Median wall-clock time on Windows 11, Ryzen 7 5700X, five timed runs after
+a warm-up. These three comparisons preserve file bytes. All sizes include
+the complete archive.
 
-1. Input is split into ~8 MiB segments (safetensors / GGUF headers get their own segment).
-2. Prefilter on a 256 KiB sample: RLE if it shrinks the sample below 85 %,
-   Delta if it lowers entropy by ≥ 0.25 bit/byte.
-3. Codec: by extension (`txt json lua xml html css js md yaml yml` → Brotli,
-   `bin safetensors gguf pth pt ckpt` → LZMA), otherwise entropy of the first 4 KiB
-   (> 7.5 bit/byte → LZMA, else Brotli). With `--trial` both are tried.
-4. Janus Notation is tried on unfiltered segments ≥ 64 bytes and kept only if smaller.
-5. If nothing shrinks the segment it is stored.
+| Input | Janus 0.3.0 | Janus 0.4.0 `--fast` | 7z LZMA2 |
+|---|---:|---:|---:|
+| 48 generated Lua and JSON files | 2.445 s · 33,450 B | **0.109 s · 28,162 B** | 0.143 s · 32,683 B |
+| 26 mixed files | 3.017 s · 1,311,385 B | **0.072 s** · 1,356,343 B | 0.136 s · **1,310,261 B** |
+| 48 files from a [Godot demo](https://github.com/godotengine/godot-demo-projects/tree/64e8cd6dd1495acf1dfa1461d632b9b18abeab0e/2d/dodge_the_creeps) | 2.496 s · 1,711,970 B | **0.081 s** · 1,776,426 B | 0.151 s · **1,710,943 B** |
 
-Folder bundles have no single extension, so the entropy rule (or `--trial`) decides.
+On the Godot project, `--fast` cut pack time by a factor of 30.8 versus
+0.3.0 at a 3.8% size cost. tar + Zstd was faster still at 0.033 s with
+a 1,817,822-byte archive. For a smaller Janus archive, `--trial` produced
+1,708,920 bytes in 2.866 s.
 
-## Debug output
+[Full results and scripts](benchmarks/RESULTS.md) include extraction times,
+ZIP, tar + Zstd, incompressible data, media, memory use and cases where
+0.3.0 did better.
 
-* Progress line: `Compressing 42.0% | 10.00 MB / 23.80 MB | 1.20 MB/s | ETA 11.5s`.
-* `--log file.json`: timestamp, mode, sizes, ratio, time, peak memory and, for compression,
-  per-segment algorithm / prefilter / notation sizes / CRC (same keys as 0.2).
-* `janus inspect --json`: full segment table of any archive.
+## Inside a Janus archive
 
-## Library
+- **Janus Notation** finds repeated text around changing numbers. A level
+  containing thousands of similar spawn calls is a good candidate. The
+  encoder keeps the transform when it helps the final compressed size.
+- **JPIX** samples the image to choose color representation and per-channel
+  predictors. It competes with lossless WebP where supported. Transparent
+  pixels retain their color values.
+- **Segmented storage** lets adjacent small files compress together. Janus
+  chooses Brotli, LZMA or stored bytes per segment. CRC32 detects damage.
+  The format provides no encryption or authentication.
 
-* Rust: `janus::compress_file`, `decompress_file`, `pack_directory`, `unpack_directory`,
-  `list_bundle`, `inspect_archive`, `compress_bytes`, `decompress_bytes`,
-  with `CompressOptions` and a `ProgressObserver` trait (progress, per-segment info, cancellation).
-* Media (Rust): `janus::media::pack::pack_media_directory`, `media::batch::process_directory`,
-  `media::image` (`encode_lossless_file_bytes`, `restore_lossless`, `encode_image`),
-  `media::pixel` (JPIX), `media::audio` (`wav_to_exact_flac`, `transcode_audio`),
-  `media::video::transcode_video`, `media::quality::{psnr, ssim}`.
-* C: `include/janus_lib.h` — same four functions as Janus 0.2.
+The container stays at v3. Compatibility checks cover single files with
+0.2 and 0.3, and directory bundles with 0.3 in both directions. The input
+stream, including the directory manifest, is limited to 8 GiB. See the
+[format and limits](docs/CLI.md#format-and-limits) before packing large projects.
 
-## Tests
+## Build from source
 
-`cargo test` runs 75 unit tests (archive, JPIX, WebP, FLAC/WAV exactness, profiles,
-media pack round trip), CLI tests and the original Janus 0.2 Python integration suite
-(`tests/python/test_integration.py`) against the Rust binary and library.
+Install stable [Rust](https://rustup.rs/) and a native C toolchain. On
+Windows use the MSVC build tools. On macOS use Xcode Command Line Tools.
 
-## License
+```sh
+cargo build --release --locked
+cargo test --locked
+```
 
-MIT (see `LICENSE`).
+The CLI and shared library are in `target/release`. Python 3.10+ is needed
+for the demo, benchmarks and packaging scripts. Each packaging command
+writes one ZIP under `build/`.
+
+| Host | Package command |
+|---|---|
+| Windows x64 | `build.bat` |
+| Linux x86-64 with glibc | `sh build.sh` |
+| macOS | `rustup target add x86_64-apple-darwin aarch64-apple-darwin` then `sh build.sh` |
+
+The universal Mac build uses an ad hoc signature and has no Apple notarization.
+If macOS blocks a downloaded binary, you can build it locally.
+FFmpeg and ffprobe are external tools for [optional conversions](docs/CLI.md#media-tools).
+Plain archives, lossless packing, extraction and verification run without them.
+
+## Use it in a tool
+
+The Rust crate exports `pack_directory`, `verify_archive`, `verify_against`,
+`unpack_directory` and the single-file API. Run `cargo doc --no-deps` for
+the API reference. The [C example](examples/roundtrip.c) uses the four-function
+C interface. See [linking instructions](docs/CLI.md#c-library).
+
+Have an archive that got bigger or a project that restores differently?
+[Share a small reproduction](CONTRIBUTING.md) or an aggregate plan. Please
+keep private project files out of public reports.
+
+[MIT license](LICENSE)

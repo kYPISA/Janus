@@ -162,17 +162,24 @@ impl NotationDecoder {
             if (NotationToken::LiteralZero.byte()..=NotationToken::LiteralEleven.byte())
                 .contains(&opcode)
             {
-                let text = (opcode - NotationToken::LiteralZero.byte()).to_string();
-                return self.emit(text.as_bytes());
+                let number = opcode - NotationToken::LiteralZero.byte();
+                return if number < 10 {
+                    self.emit(&[b'0' + number])
+                } else {
+                    self.emit(&[b'1', b'0' + number - 10])
+                };
             }
             return self.emit(&[opcode]);
         }
 
         if (ADAPTIVE_BEGIN..=ADAPTIVE_END).contains(&opcode) {
-            let Some(text) = self.adaptive_vocab.get(&opcode).cloned() else {
-                return Err(NotationError::InvalidToken);
-            };
-            return self.emit(&text);
+            let text = self
+                .adaptive_vocab
+                .get(&opcode)
+                .ok_or(NotationError::InvalidToken)?;
+            self.check_growth(text.len())?;
+            self.output.extend_from_slice(text);
+            return Ok(());
         }
 
         match opcode {
@@ -225,10 +232,19 @@ impl NotationDecoder {
                 let output_start = self.output.len();
                 self.process_next_token(depth + 1)?;
                 let segment_length = self.output.len() - output_start;
-                for _ in 1..count {
-                    self.check_growth(segment_length)?;
+                if segment_length == 0 {
+                    return Ok(());
+                }
+                let extra = segment_length
+                    .checked_mul((count - 1) as usize)
+                    .ok_or(NotationError::LiteralTooLarge)?;
+                self.check_growth(extra)?;
+                let end = self.output.len() + extra;
+                while self.output.len() < end {
+                    let available = self.output.len() - output_start;
+                    let copy = available.min(end - self.output.len());
                     self.output
-                        .extend_from_within(output_start..output_start + segment_length);
+                        .extend_from_within(output_start..output_start + copy);
                 }
                 Ok(())
             }
@@ -306,6 +322,21 @@ mod tests {
         ];
         for (value, expected) in cases {
             assert_eq!(format_general(value), expected, "value {value}");
+        }
+    }
+
+    #[test]
+    fn repetitions_are_bounded_by_the_decoded_size() {
+        let mut decoder = NotationDecoder::new(10);
+        decoder.feed_encoded_data(&[0xF5, 5, 0xF0, 2, b'x', b'y']);
+        decoder.finalize();
+        assert_eq!(decoder.decoded_data(), b"xyxyxyxyxy");
+
+        for (byte, expected) in [(0, None), (1, Some(NotationError::LiteralTooLarge))] {
+            let mut decoder = NotationDecoder::new(16);
+            decoder.feed_encoded_data(&[0xF5, 255, 255, 255, 255, 15, 0xF0, byte, b'x']);
+            decoder.finalize();
+            assert_eq!(decoder.error(), expected);
         }
     }
 

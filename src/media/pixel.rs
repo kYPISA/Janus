@@ -1,12 +1,14 @@
 //! JPIX: Janus lossless pixel codec.
 //!
-//! Pipeline: planar split, reversible subtract-green colour transform (mod 2^bits),
-//! per-plane best spatial predictor (left / up / average / MED / Paeth), zig-zag residual
-//! mapping, then the Brotli or LZMA backend, whichever is smaller. Decoding restores every
-//! sample exactly.
+//! Choose between direct RGB and subtract-green, then predict each channel
+//! independently. The residuals are zigzag mapped and stored by byte plane.
+//! Both colour transforms and all backends use the original JPIX v1 layout.
 
-use crate::archive::backend::{brotli_compress, brotli_decompress, lzma_compress, lzma_decompress};
+use crate::archive::backend::{
+    brotli_compress, brotli_decompress, fast_brotli, lzma_compress, lzma_decompress,
+};
 use crate::archive::format::{crc32, Algorithm};
+use crate::archive::EngineSelection;
 use crate::media::MediaError;
 
 const MAGIC: &[u8; 4] = b"JPIX";
@@ -80,7 +82,24 @@ impl PixelData {
         }
     }
 
-    /// Little-endian sample bytes (used for the integrity checksum).
+    fn checksum(&self) -> u32 {
+        match self {
+            Self::U8(samples) => crc32(samples),
+            Self::U16(samples) => {
+                let mut hasher = crc32fast::Hasher::new();
+                let mut buffer = [[0u8; 2]; 4096];
+                for chunk in samples.chunks(buffer.len()) {
+                    for (dst, sample) in buffer.iter_mut().zip(chunk) {
+                        *dst = sample.to_le_bytes();
+                    }
+                    hasher.update(buffer[..chunk.len()].as_flattened());
+                }
+                hasher.finalize()
+            }
+        }
+    }
+
+    /// Interleaved sample bytes in little-endian order.
     pub fn to_le_bytes(&self) -> Vec<u8> {
         match self {
             PixelData::U8(samples) => samples.clone(),
@@ -190,22 +209,15 @@ impl Predictor {
 }
 
 #[inline]
-fn neighbours(plane: &[u32], width: usize, x: usize, y: usize) -> (u32, u32, u32) {
-    let index = y * width + x;
-    match (x, y) {
-        (0, 0) => (0, 0, 0),
-        (_, 0) => (plane[index - 1], plane[index - 1], plane[index - 1]),
-        (0, _) => (
-            plane[index - width],
-            plane[index - width],
-            plane[index - width],
-        ),
-        _ => (
-            plane[index - 1],
-            plane[index - width],
-            plane[index - width - 1],
-        ),
+fn neighbours(index: usize, x: usize, width: usize, get: impl Fn(usize) -> u32) -> (u32, u32, u32) {
+    if index == 0 {
+        return (0, 0, 0);
     }
+    if x == 0 || index < width {
+        let value = get(if x == 0 { index - width } else { index - 1 });
+        return (value, value, value);
+    }
+    (get(index - 1), get(index - width), get(index - width - 1))
 }
 
 #[inline]
@@ -230,66 +242,134 @@ fn mask(bits: u32) -> u32 {
     }
 }
 
-fn residuals(plane: &[u32], width: usize, predictor: Predictor, bits: u32) -> Vec<u32> {
-    let height = plane.len() / width;
-    let mut output = Vec::with_capacity(plane.len());
-    for y in 0..height {
-        for x in 0..width {
-            let (left, up, up_left) = neighbours(plane, width, x, y);
-            let prediction = predictor.predict(left, up, up_left);
-            let value = plane[y * width + x];
-            output.push(zigzag(value.wrapping_sub(prediction) & mask(bits), bits));
-        }
-    }
-    output
+// Sample across the whole plane. Varying the offset within each interval
+// avoids following the same column of a tiled texture on every row.
+const PREDICTOR_SAMPLES: usize = 16_384;
+
+struct Plane<'a> {
+    image: &'a PixelImage,
+    channel: usize,
+    subtract_green: bool,
 }
 
-fn plane_cost(plane: &[u32], width: usize, predictor: Predictor, bits: u32) -> u64 {
-    let height = plane.len() / width;
-    let step = if height > 512 { 4 } else { 1 };
-    let mut cost = 0u64;
-    for y in (0..height).step_by(step) {
-        for x in 0..width {
-            let (left, up, up_left) = neighbours(plane, width, x, y);
-            let value = plane[y * width + x];
-            let z = zigzag(
-                value.wrapping_sub(predictor.predict(left, up, up_left)) & mask(bits),
-                bits,
-            );
-            cost += u64::from(32 - z.leading_zeros());
+impl Plane<'_> {
+    #[inline]
+    fn sample(&self, pixel: usize) -> u32 {
+        let start = pixel * self.image.layout.channels();
+        let value = self.image.data.get(start + self.channel);
+        if self.subtract_green {
+            value.wrapping_sub(self.image.data.get(start + 1)) & mask(self.image.data.bits())
+        } else {
+            value
         }
     }
-    cost
-}
 
-fn split_planes(image: &PixelImage, subtract_green: bool) -> Vec<Vec<u32>> {
-    let channels = image.layout.channels();
-    let pixels = image.data.len() / channels;
-    let bits = image.data.bits();
-    let mut planes = vec![Vec::with_capacity(pixels); channels];
-    for pixel in 0..pixels {
-        for (channel, plane) in planes.iter_mut().enumerate() {
-            plane.push(image.data.get(pixel * channels + channel));
+    fn best_predictor(&self) -> (Predictor, u64) {
+        let width = self.image.width as usize;
+        let pixels = width * self.image.height as usize;
+        let bits = self.image.data.bits();
+        let step = pixels.div_ceil(PREDICTOR_SAMPLES);
+        let mut costs = [0u64; Predictor::ALL.len()];
+        for start in (0..pixels).step_by(step) {
+            let offset = (start as u32).wrapping_mul(2_654_435_761) >> 16;
+            let index = start + offset as usize % step.min(pixels - start);
+            let value = self.sample(index);
+            let (left, up, corner) = neighbours(index, index % width, width, |i| self.sample(i));
+            for (cost, predictor) in costs.iter_mut().zip(Predictor::ALL) {
+                let residual = value.wrapping_sub(predictor.predict(left, up, corner));
+                *cost += u64::from(32 - zigzag(residual, bits).leading_zeros());
+            }
         }
+        Predictor::ALL
+            .into_iter()
+            .zip(costs)
+            .min_by_key(|&(_, cost)| cost)
+            .unwrap()
     }
-    if subtract_green {
-        let green = planes[1].clone();
-        for plane_index in [0usize, 2] {
-            for (value, green) in planes[plane_index].iter_mut().zip(&green) {
-                *value = value.wrapping_sub(*green) & mask(bits);
+
+    fn write_residuals(&self, predictor: Predictor, output: &mut [u8]) {
+        let width = self.image.width as usize;
+        let bits = self.image.data.bits();
+        let pixels = width * self.image.height as usize;
+        // JPIX stores each 16-bit plane as separate high and low byte runs.
+        let (high, low) = output.split_at_mut(output.len() - pixels);
+        for y in 0..self.image.height as usize {
+            for x in 0..width {
+                let index = y * width + x;
+                let (left, up, corner) = neighbours(index, x, width, |i| self.sample(i));
+                let residual = self
+                    .sample(index)
+                    .wrapping_sub(predictor.predict(left, up, corner));
+                let value = zigzag(residual, bits);
+                low[index] = value as u8;
+                if bits == 16 {
+                    high[index] = (value >> 8) as u8;
+                }
             }
         }
     }
-    planes
 }
 
-fn push_residual_bytes(output: &mut Vec<u8>, residuals: &[u32], bits: u32) {
-    if bits == 8 {
-        output.extend(residuals.iter().map(|value| *value as u8));
-    } else {
-        output.extend(residuals.iter().map(|value| (value >> 8) as u8));
-        output.extend(residuals.iter().map(|value| *value as u8));
+struct Prediction {
+    channels: Vec<Predictor>,
+    subtract_green: bool,
+}
+
+fn choose_predictors(image: &PixelImage) -> (Prediction, Option<Prediction>) {
+    let channels = image.layout.channels();
+    let direct: Vec<_> = (0..channels)
+        .map(|channel| {
+            Plane {
+                image,
+                channel,
+                subtract_green: false,
+            }
+            .best_predictor()
+        })
+        .collect();
+    let rgb = Prediction {
+        channels: direct.iter().map(|&(predictor, _)| predictor).collect(),
+        subtract_green: false,
+    };
+    if channels < 3 {
+        return (rgb, None);
     }
+    // A material map can contain independent masks instead of related colours.
+    let [red, blue] = [0, 2].map(|channel| {
+        Plane {
+            image,
+            channel,
+            subtract_green: true,
+        }
+        .best_predictor()
+    });
+    let mut transformed = Prediction {
+        channels: rgb.channels.clone(),
+        subtract_green: true,
+    };
+    transformed.channels[0] = red.0;
+    transformed.channels[2] = blue.0;
+
+    // A zero difference means the sampled channel matches green. A raw
+    // copy is cheap for the backend too, provided it fits in its window.
+    let plane_bytes = image.raw_size() / channels as u64;
+    let direct_cost = |channel: usize, delta: u64| {
+        if delta == 0 && plane_bytes < 1 << 24 {
+            0
+        } else {
+            direct[channel].1
+        }
+    };
+    let plain = direct_cost(0, red.1) + direct_cost(2, blue.1);
+    let delta = red.1 + blue.1;
+    let (best, other) = if delta <= plain {
+        (transformed, rgb)
+    } else {
+        (rgb, transformed)
+    };
+    // Only the trial profile spends a second full encode on a close call.
+    let close = plain != 0 && plain.abs_diff(delta) * 8 <= plain.max(delta);
+    (best, close.then_some(other))
 }
 
 /// Statistics of one JPIX encode.
@@ -304,50 +384,81 @@ pub struct PixelEncodeInfo {
 
 /// Encodes an image losslessly into a JPIX stream.
 pub fn encode_pixels(image: &PixelImage) -> Result<(Vec<u8>, PixelEncodeInfo), MediaError> {
+    encode_pixels_with(image, EngineSelection::Heuristic)
+}
+
+pub(crate) fn encode_pixels_with(
+    image: &PixelImage,
+    selection: EngineSelection,
+) -> Result<(Vec<u8>, PixelEncodeInfo), MediaError> {
     image.validate()?;
-    let bits = image.data.bits();
-    let width = image.width as usize;
-    let subtract_green = matches!(image.layout, PixelLayout::Rgb | PixelLayout::Rgba);
-    let planes = split_planes(image, subtract_green);
-
-    let chosen: Vec<(Predictor, Vec<u32>)> = {
-        use rayon::prelude::*;
-        planes
-            .par_iter()
-            .map(|plane| {
-                let best = Predictor::ALL
-                    .iter()
-                    .copied()
-                    .min_by_key(|predictor| plane_cost(plane, width, *predictor, bits))
-                    .unwrap_or(Predictor::Med);
-                (best, residuals(plane, width, best, bits))
-            })
-            .collect()
-    };
-
-    let mut body = Vec::with_capacity(image.raw_size() as usize);
-    for (_, residual) in &chosen {
-        push_residual_bytes(&mut body, residual, bits);
-    }
-
-    let (lzma, brotli) = rayon::join(
-        || lzma_compress(&body),
-        || {
-            if body.len() <= BROTLI_TRIAL_LIMIT {
-                brotli_compress(&body).map(Some)
-            } else {
-                Ok(None)
+    let (best, alternate) = choose_predictors(image);
+    let mut result = encode_prediction(image, selection, best)?;
+    if selection == EngineSelection::Trial {
+        if let Some(alternate) = alternate {
+            let other = encode_prediction(image, selection, alternate)?;
+            if other.0.len() < result.0.len() {
+                result = other;
             }
-        },
-    );
-    let lzma = lzma.map_err(MediaError::from)?;
-    let brotli = brotli.map_err(MediaError::from)?;
-    let (algorithm, payload) = match brotli {
-        Some(brotli) if brotli.len() < lzma.len() => (Algorithm::BrotliL11, brotli),
-        _ => (Algorithm::LzmaUltra, lzma),
+        }
+    }
+    Ok(result)
+}
+
+fn encode_prediction(
+    image: &PixelImage,
+    selection: EngineSelection,
+    prediction: Prediction,
+) -> Result<(Vec<u8>, PixelEncodeInfo), MediaError> {
+    use rayon::prelude::*;
+    let bits = image.data.bits();
+    let Prediction {
+        channels: predictors,
+        subtract_green,
+    } = prediction;
+    let mut body = vec![0; image.raw_size() as usize];
+    let plane_bytes = body.len() / image.layout.channels();
+    body.par_chunks_mut(plane_bytes)
+        .enumerate()
+        .for_each(|(channel, output)| {
+            let plane = Plane {
+                image,
+                channel,
+                subtract_green: subtract_green && matches!(channel, 0 | 2),
+            };
+            plane.write_residuals(predictors[channel], output);
+        });
+
+    let (algorithm, payload) = if selection == EngineSelection::Fast {
+        (Algorithm::BrotliL11, fast_brotli(&body)?)
+    } else if body.len() > BROTLI_TRIAL_LIMIT {
+        (Algorithm::LzmaUltra, lzma_compress(&body)?)
+    } else {
+        let (lzma, brotli) = rayon::join(|| lzma_compress(&body), || brotli_compress(&body));
+        let (lzma, brotli) = (lzma?, brotli?);
+        if brotli.len() < lzma.len() {
+            (Algorithm::BrotliL11, brotli)
+        } else {
+            (Algorithm::LzmaUltra, lzma)
+        }
+    };
+    let (algorithm, payload) =
+        if selection == EngineSelection::Trial && body.len() <= BROTLI_TRIAL_LIMIT {
+            let fast = fast_brotli(&body)?;
+            if fast.len() < payload.len() {
+                (Algorithm::BrotliL11, fast)
+            } else {
+                (algorithm, payload)
+            }
+        } else {
+            (algorithm, payload)
+        };
+    let (algorithm, payload) = if payload.len() >= body.len() {
+        (Algorithm::Store, body)
+    } else {
+        (algorithm, payload)
     };
 
-    let predictors: Vec<Predictor> = chosen.iter().map(|(predictor, _)| *predictor).collect();
     let mut output = Vec::with_capacity(payload.len() + 32);
     output.extend_from_slice(MAGIC);
     output.push(VERSION);
@@ -362,7 +473,7 @@ pub fn encode_pixels(image: &PixelImage) -> Result<(Vec<u8>, PixelEncodeInfo), M
     output.extend_from_slice(&image.height.to_le_bytes());
     output.extend(predictors.iter().map(|predictor| predictor.to_byte()));
     output.push(algorithm.id());
-    output.extend_from_slice(&crc32(&image.data.to_le_bytes()).to_le_bytes());
+    output.extend_from_slice(&image.data.checksum().to_le_bytes());
     output.extend_from_slice(&payload);
 
     let info = PixelEncodeInfo {
@@ -380,18 +491,46 @@ pub fn is_jpix(data: &[u8]) -> bool {
     data.starts_with(MAGIC)
 }
 
-fn reconstruct(residuals: &[u32], width: usize, predictor: Predictor, bits: u32) -> Vec<u32> {
-    let mut plane = vec![0u32; residuals.len()];
-    let height = residuals.len() / width;
-    for y in 0..height {
-        for x in 0..width {
-            let (left, up, up_left) = neighbours(&plane, width, x, y);
-            let prediction = predictor.predict(left, up, up_left);
-            plane[y * width + x] =
-                prediction.wrapping_add(unzigzag(residuals[y * width + x], bits)) & mask(bits);
+fn reconstruct<T: Copy + Default + Into<u32>>(
+    body: &[u8],
+    width: usize,
+    predictors: &[Predictor],
+    subtract_green: bool,
+    sample: impl Fn(u32) -> T,
+) -> Vec<T> {
+    let channels = predictors.len();
+    let bytes = std::mem::size_of::<T>();
+    let bits = (bytes * 8) as u32;
+    let pixels = body.len() / (channels * bytes);
+    let mut samples = vec![T::default(); pixels * channels];
+    // Write straight into the interleaved buffer. The colour transform
+    // must wait until all predictors have finished using their neighbours.
+    for (channel, &predictor) in predictors.iter().enumerate() {
+        let start = channel * pixels * bytes;
+        let (high, low) = body[start..start + pixels * bytes].split_at(pixels * (bytes - 1));
+        for y in 0..pixels / width {
+            for x in 0..width {
+                let index = y * width + x;
+                let (left, up, corner) =
+                    neighbours(index, x, width, |i| samples[i * channels + channel].into());
+                let mut residual = u32::from(low[index]);
+                if bytes == 2 {
+                    residual |= u32::from(high[index]) << 8;
+                }
+                let prediction = predictor.predict(left, up, corner);
+                samples[index * channels + channel] =
+                    sample(prediction.wrapping_add(unzigzag(residual, bits)));
+            }
         }
     }
-    plane
+    if subtract_green {
+        for pixel in samples.chunks_exact_mut(channels) {
+            let green = pixel[1].into();
+            pixel[0] = sample(pixel[0].into() + green);
+            pixel[2] = sample(pixel[2].into() + green);
+        }
+    }
+    samples
 }
 
 /// Decodes a JPIX stream back to the exact original samples.
@@ -407,6 +546,9 @@ pub fn decode_pixels(stream: &[u8]) -> Result<PixelImage, MediaError> {
     let bits = u32::from(stream[6]);
     if bits != 8 && bits != 16 {
         return Err(corrupt("bad bit depth"));
+    }
+    if stream[7] & !FLAG_SUBTRACT_GREEN != 0 {
+        return Err(corrupt("unsupported flags"));
     }
     let subtract_green = stream[7] & FLAG_SUBTRACT_GREEN != 0;
     if subtract_green && !matches!(layout, PixelLayout::Rgb | PixelLayout::Rgba) {
@@ -451,48 +593,24 @@ pub fn decode_pixels(stream: &[u8]) -> Result<PixelImage, MediaError> {
         }
     };
 
-    let width_usize = width as usize;
-    let plane_bytes = pixels * bytes_per_sample;
-    let mut planes: Vec<Vec<u32>> = Vec::with_capacity(channels);
-    for (channel, predictor) in predictors.iter().enumerate() {
-        let chunk = &body[channel * plane_bytes..(channel + 1) * plane_bytes];
-        let residual: Vec<u32> = if bits == 8 {
-            chunk.iter().map(|byte| u32::from(*byte)).collect()
-        } else {
-            let (high, low) = chunk.split_at(pixels);
-            high.iter()
-                .zip(low)
-                .map(|(high, low)| (u32::from(*high) << 8) | u32::from(*low))
-                .collect()
-        };
-        planes.push(reconstruct(&residual, width_usize, *predictor, bits));
-    }
-    if subtract_green {
-        let green = planes[1].clone();
-        for plane_index in [0usize, 2] {
-            for (value, green) in planes[plane_index].iter_mut().zip(&green) {
-                *value = value.wrapping_add(*green) & mask(bits);
-            }
-        }
-    }
     let data = if bits == 8 {
-        let mut samples = Vec::with_capacity(pixels * channels);
-        for pixel in 0..pixels {
-            for plane in &planes {
-                samples.push(plane[pixel] as u8);
-            }
-        }
-        PixelData::U8(samples)
+        PixelData::U8(reconstruct(
+            &body,
+            width as usize,
+            &predictors,
+            subtract_green,
+            |value| value as u8,
+        ))
     } else {
-        let mut samples = Vec::with_capacity(pixels * channels);
-        for pixel in 0..pixels {
-            for plane in &planes {
-                samples.push(plane[pixel] as u16);
-            }
-        }
-        PixelData::U16(samples)
+        PixelData::U16(reconstruct(
+            &body,
+            width as usize,
+            &predictors,
+            subtract_green,
+            |value| value as u16,
+        ))
     };
-    if crc32(&data.to_le_bytes()) != checksum {
+    if data.checksum() != checksum {
         return Err(corrupt("checksum mismatch"));
     }
     Ok(PixelImage {
@@ -591,12 +709,68 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_masks_and_tinted_greys_choose_different_transforms() {
+        for correlated in [false, true] {
+            let mut rng = 43u32;
+            let data = (0..256 * 193)
+                .flat_map(|i| {
+                    rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let green = (rng >> 24) as u8;
+                    let alpha = if i % 7 == 0 { 0 } else { 255 };
+                    if correlated {
+                        [green.wrapping_add(7), green, green.wrapping_sub(29), alpha]
+                    } else {
+                        [i as u8, green, 128, alpha]
+                    }
+                })
+                .collect();
+            let image = PixelImage {
+                width: 256,
+                height: 193,
+                layout: PixelLayout::Rgba,
+                data: PixelData::U8(data),
+            };
+            let (encoded, info) = encode_pixels_with(&image, EngineSelection::Fast).unwrap();
+            assert_eq!(info.subtract_green, correlated);
+            assert_eq!(decode_pixels(&encoded).unwrap(), image);
+        }
+    }
+
+    #[test]
+    fn sixteen_bit_checksum_and_predictors_cover_narrow_images() {
+        for (width, height) in [(1, 21), (33, 1), (119, 87)] {
+            for layout in [
+                PixelLayout::Gray,
+                PixelLayout::GrayAlpha,
+                PixelLayout::Rgb,
+                PixelLayout::Rgba,
+            ] {
+                let samples = (0..width * height * layout.channels())
+                    .map(|i| i.wrapping_mul(14449) as u16)
+                    .collect();
+                let image = PixelImage {
+                    width: width as u32,
+                    height: height as u32,
+                    layout,
+                    data: PixelData::U16(samples),
+                };
+                assert_eq!(image.data.checksum(), crc32(&image.data.to_le_bytes()));
+                let (encoded, _) = encode_pixels_with(&image, EngineSelection::Fast).unwrap();
+                assert_eq!(decode_pixels(&encoded).unwrap(), image);
+            }
+        }
+    }
+
+    #[test]
     fn corruption_is_detected() {
         let image = gradient(40, 40, PixelLayout::Rgb);
         let (stream, _) = encode_pixels(&image).unwrap();
         for cut in [0, 10, stream.len() - 1] {
             assert!(decode_pixels(&stream[..cut]).is_err());
         }
+        let mut bad = stream.clone();
+        bad[7] |= 0x80;
+        assert!(decode_pixels(&bad).is_err());
         let mut bad = stream.clone();
         bad[5] = 9;
         assert!(decode_pixels(&bad).is_err());

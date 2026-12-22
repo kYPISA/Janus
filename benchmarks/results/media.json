@@ -1,0 +1,371 @@
+{
+  "machine": {
+    "os": "Windows 11 10.0.26300",
+    "cpu": "AMD Ryzen 7 5700X 8-Core Processor",
+    "logical_cpus": 16,
+    "python": "3.14.6"
+  },
+  "threads_requested": 2,
+  "runs": 5,
+  "warmups": 1,
+  "ffmpeg": "ffmpeg version 8.1.2-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "input_bytes": 1053465,
+  "file_count": 7,
+  "results": {
+    "baseline-lossless": {
+      "version": "janus 0.3.0",
+      "bytes": 510809,
+      "sizes": [
+        510809,
+        510809,
+        510809,
+        510809,
+        510809
+      ],
+      "pack": {
+        "seconds": [
+          2.985839,
+          2.984856,
+          2.972635,
+          2.972461,
+          3.031336
+        ],
+        "median_s": 2.984856,
+        "min_s": 2.972461,
+        "max_s": 3.031336,
+        "mib_per_s": 0.337,
+        "max_peak_bytes": 303931392
+      },
+      "unpack": {
+        "seconds": [
+          0.222205,
+          0.216935,
+          0.216884,
+          0.219219,
+          0.220868
+        ],
+        "median_s": 0.219219,
+        "min_s": 0.216884,
+        "max_s": 0.222205,
+        "mib_per_s": 4.583,
+        "max_peak_bytes": 14331904
+      },
+      "entries": {
+        "albedo.png": {
+          "payload": 50007,
+          "codec": "jpix"
+        },
+        "channels.png": {
+          "payload": 261449,
+          "codec": "jpix"
+        },
+        "gradient.png": {
+          "payload": 100,
+          "codec": "webp"
+        },
+        "height.png": {
+          "payload": 341,
+          "codec": "jpix"
+        },
+        "masks.png": {
+          "payload": 52512,
+          "codec": "webp"
+        },
+        "shared.png": {
+          "payload": 62154,
+          "codec": "webp"
+        },
+        "steps.wav": {
+          "payload": 94172,
+          "codec": "flac"
+        }
+      }
+    },
+    "byte-exact": {
+      "version": "janus 0.4.0",
+      "bytes": 932129,
+      "sizes": [
+        932129,
+        932129,
+        932129,
+        932129,
+        932129
+      ],
+      "pack": {
+        "seconds": [
+          0.180475,
+          0.165336,
+          0.169628,
+          0.180194,
+          0.180861
+        ],
+        "median_s": 0.180194,
+        "min_s": 0.165336,
+        "max_s": 0.180861,
+        "mib_per_s": 5.575,
+        "max_peak_bytes": 27672576
+      },
+      "unpack": {
+        "seconds": [
+          0.062785,
+          0.064393,
+          0.063499,
+          0.064174,
+          0.064158
+        ],
+        "median_s": 0.064158,
+        "min_s": 0.062785,
+        "max_s": 0.064393,
+        "mib_per_s": 15.659,
+        "max_peak_bytes": 15740928
+      },
+      "entries": {
+        "albedo.png": {
+          "payload": 147761,
+          "codec": "bytes"
+        },
+        "channels.png": {
+          "payload": 276876,
+          "codec": "bytes"
+        },
+        "gradient.png": {
+          "payload": 136796,
+          "codec": "bytes"
+        },
+        "height.png": {
+          "payload": 46766,
+          "codec": "bytes"
+        },
+        "masks.png": {
+          "payload": 132491,
+          "codec": "bytes"
+        },
+        "shared.png": {
+          "payload": 136319,
+          "codec": "bytes"
+        },
+        "steps.wav": {
+          "payload": 176456,
+          "codec": "bytes"
+        }
+      }
+    },
+    "lossless": {
+      "version": "janus 0.4.0",
+      "bytes": 326153,
+      "sizes": [
+        326153,
+        326153,
+        326153,
+        326153,
+        326153
+      ],
+      "pack": {
+        "seconds": [
+          0.594867,
+          0.615157,
+          0.622446,
+          0.603589,
+          0.615025
+        ],
+        "median_s": 0.615025,
+        "min_s": 0.594867,
+        "max_s": 0.622446,
+        "mib_per_s": 1.634,
+        "max_peak_bytes": 207065088
+      },
+      "unpack": {
+        "seconds": [
+          0.180826,
+          0.178384,
+          0.178036,
+          0.179942,
+          0.179928
+        ],
+        "median_s": 0.179928,
+        "min_s": 0.178036,
+        "max_s": 0.180826,
+        "mib_per_s": 5.584,
+        "max_peak_bytes": 13967360
+      },
+      "entries": {
+        "albedo.png": {
+          "payload": 49984,
+          "codec": "jpix"
+        },
+        "channels.png": {
+          "payload": 93628,
+          "codec": "jpix"
+        },
+        "gradient.png": {
+          "payload": 100,
+          "codec": "webp"
+        },
+        "height.png": {
+          "payload": 341,
+          "codec": "jpix"
+        },
+        "masks.png": {
+          "payload": 49345,
+          "codec": "jpix"
+        },
+        "shared.png": {
+          "payload": 49318,
+          "codec": "jpix"
+        },
+        "steps.wav": {
+          "payload": 95869,
+          "codec": "flac"
+        }
+      }
+    },
+    "lossless-fast": {
+      "version": "janus 0.4.0",
+      "bytes": 329943,
+      "sizes": [
+        329943,
+        329943,
+        329943,
+        329943,
+        329943
+      ],
+      "pack": {
+        "seconds": [
+          0.089595,
+          0.090184,
+          0.09209,
+          0.095992,
+          0.092864
+        ],
+        "median_s": 0.09209,
+        "min_s": 0.089595,
+        "max_s": 0.095992,
+        "mib_per_s": 10.91,
+        "max_peak_bytes": 22781952
+      },
+      "unpack": {
+        "seconds": [
+          0.167233,
+          0.168721,
+          0.173119,
+          0.168864,
+          0.167819
+        ],
+        "median_s": 0.168721,
+        "min_s": 0.167233,
+        "max_s": 0.173119,
+        "mib_per_s": 5.955,
+        "max_peak_bytes": 13877248
+      },
+      "entries": {
+        "albedo.png": {
+          "payload": 50350,
+          "codec": "jpix"
+        },
+        "channels.png": {
+          "payload": 93786,
+          "codec": "jpix"
+        },
+        "gradient.png": {
+          "payload": 100,
+          "codec": "webp"
+        },
+        "height.png": {
+          "payload": 367,
+          "codec": "jpix"
+        },
+        "masks.png": {
+          "payload": 49358,
+          "codec": "jpix"
+        },
+        "shared.png": {
+          "payload": 49328,
+          "codec": "jpix"
+        },
+        "steps.wav": {
+          "payload": 95869,
+          "codec": "flac"
+        }
+      }
+    },
+    "lossless-trial": {
+      "version": "janus 0.4.0",
+      "bytes": 321512,
+      "sizes": [
+        321512,
+        321512,
+        321512,
+        321512,
+        321512
+      ],
+      "pack": {
+        "seconds": [
+          4.967931,
+          5.018598,
+          5.024903,
+          4.991891,
+          4.997815
+        ],
+        "median_s": 4.997815,
+        "min_s": 4.967931,
+        "max_s": 5.024903,
+        "mib_per_s": 0.201,
+        "max_peak_bytes": 57556992
+      },
+      "unpack": {
+        "seconds": [
+          0.16694,
+          0.168141,
+          0.169073,
+          0.171822,
+          0.168201
+        ],
+        "median_s": 0.168201,
+        "min_s": 0.16694,
+        "max_s": 0.171822,
+        "mib_per_s": 5.973,
+        "max_peak_bytes": 13844480
+      },
+      "entries": {
+        "albedo.png": {
+          "payload": 49984,
+          "codec": "jpix"
+        },
+        "channels.png": {
+          "payload": 93628,
+          "codec": "jpix"
+        },
+        "gradient.png": {
+          "payload": 100,
+          "codec": "webp"
+        },
+        "height.png": {
+          "payload": 341,
+          "codec": "jpix"
+        },
+        "masks.png": {
+          "payload": 49345,
+          "codec": "jpix"
+        },
+        "shared.png": {
+          "payload": 49318,
+          "codec": "jpix"
+        },
+        "steps.wav": {
+          "payload": 95869,
+          "codec": "flac"
+        }
+      }
+    }
+  },
+  "files": {
+    "albedo.png": 147761,
+    "channels.png": 276876,
+    "gradient.png": 136796,
+    "height.png": 46766,
+    "masks.png": 132491,
+    "shared.png": 136319,
+    "steps.wav": 176456
+  },
+  "case": "generated"
+}

@@ -8,6 +8,7 @@ use liblzma::stream::{Action, LzmaOptions, MatchFinder, Mode, Status, Stream};
 use crate::archive::ArchiveError;
 
 pub const BROTLI_QUALITY: i32 = 11;
+pub const FAST_QUALITY: i32 = 5;
 pub const BROTLI_WINDOW_BITS: i32 = 24;
 pub const LZMA_PROPS_LEN: usize = 5;
 pub const LZMA_MAX_DICTIONARY: u32 = 1 << 26;
@@ -16,8 +17,16 @@ const LZMA_ALONE_HEADER_LEN: usize = 13;
 
 /// Compresses with Brotli quality 11, 16 MiB window, generic mode (Janus 0.2 settings).
 pub fn brotli_compress(data: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    brotli_with_quality(data, BROTLI_QUALITY)
+}
+
+pub(crate) fn fast_brotli(data: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    brotli_with_quality(data, FAST_QUALITY)
+}
+
+fn brotli_with_quality(data: &[u8], quality: i32) -> Result<Vec<u8>, ArchiveError> {
     let params = BrotliEncoderParams {
-        quality: BROTLI_QUALITY,
+        quality,
         lgwin: BROTLI_WINDOW_BITS,
         mode: BrotliEncoderMode::BROTLI_MODE_GENERIC,
         size_hint: data.len(),

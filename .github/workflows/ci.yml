@@ -2,6 +2,8 @@ name: CI
 on:
   push:
   pull_request:
+permissions:
+  contents: read
 jobs:
   test:
     strategy:
@@ -10,24 +12,67 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Install both macOS targets
+        if: runner.os == 'macOS'
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
       - name: Build script (Unix)
         if: runner.os != 'Windows'
-        run: ./build.sh
+        run: sh build.sh
       - name: Build script (Windows)
         if: runner.os == 'Windows'
         shell: cmd
         run: build.bat
-      - uses: actions/upload-artifact@v4
+      - name: Extract the packaged release
+        shell: bash
+        run: |
+          python -m zipfile -e build/*.zip target/package-test
+          if [[ "$RUNNER_OS" != "Windows" ]]; then chmod +x target/package-test/janus; fi
+      - name: Test release CLI and C API
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Windows) exe=janus.exe; lib=janus.dll ;;
+            macOS)   exe=janus; lib=libjanus.dylib ;;
+            Linux)   exe=janus; lib=libjanus.so ;;
+          esac
+          python -B tests/python/test_integration.py --exe "target/package-test/$exe" --library "target/package-test/$lib" -v
+          python -B target/package-test/benchmarks/demo.py
+      - name: Verify both macOS architectures
+        if: runner.os == 'macOS'
+        run: |
+          for f in target/package-test/janus target/package-test/libjanus.dylib; do
+            lipo -verify_arch x86_64 arm64 "$f"
+            codesign --verify --strict --all-architectures "$f"
+          done
+      - name: Compile the C example
+        if: runner.os != 'Windows'
+        working-directory: target/package-test
+        run: |
+          case "$RUNNER_OS" in
+            macOS) rpath='@executable_path' ;;
+            Linux) rpath='$ORIGIN' ;;
+          esac
+          cc -I. examples/roundtrip.c -L. -ljanus "-Wl,-rpath,$rpath" -o roundtrip
+          ./roundtrip LICENSE test.jan restored.txt
+          cmp LICENSE restored.txt
+      - name: Test FFmpeg conversions and failed writes
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python -B tests/python/test_media.py --exe target/package-test/janus -v
+      - uses: actions/upload-artifact@v7
         with:
-          name: janus-${{ matrix.os }}
-          path: build/
+          path: build/*.zip
+          archive: false
+          if-no-files-found: error

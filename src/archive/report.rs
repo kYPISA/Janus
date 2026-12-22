@@ -15,8 +15,12 @@ pub struct SegmentLog {
     pub original_size: u64,
     pub compressed_size: u64,
     pub algorithm: Algorithm,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brotli_quality: Option<i32>,
     pub prefilter: Prefilter,
     pub notation_applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notation_style: Option<&'static str>,
     pub notation_size_before: u64,
     pub notation_size_after: u64,
     pub crc32: u32,
@@ -110,7 +114,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
-/// Peak resident set size of the current process (Linux `VmHWM`; 0 elsewhere).
+/// Peak resident bytes for this process, excluding children. Zero if unavailable.
 pub fn peak_memory_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
@@ -129,7 +133,38 @@ pub fn peak_memory_bytes() -> u64 {
         }
         0
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::GetCurrentProcess,
+        };
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: size,
+            ..Default::default()
+        };
+        // SAFETY: the pseudo-handle is valid for this process and counters
+        // is writable for exactly the number of bytes passed to the OS.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+        if ok != 0 {
+            counters.PeakWorkingSetSize as u64
+        } else {
+            0
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // SAFETY: getrusage initialises the full structure on success.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
+            // Darwin reports ru_maxrss in bytes.
+            unsafe { usage.assume_init() }.ru_maxrss.max(0) as u64
+        } else {
+            0
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         0
     }
@@ -160,6 +195,12 @@ mod tests {
             utc_timestamp(SystemTime::UNIX_EPOCH),
             "1970-01-01T00:00:00Z"
         );
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn peak_memory_is_reported() {
+        assert!(peak_memory_bytes() > 0);
     }
 
     #[test]

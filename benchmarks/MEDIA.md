@@ -1,4 +1,6 @@
-# Media benchmarks (Janus 0.3.0)
+# Historical media benchmarks (Janus 0.3.0)
+
+For Janus 0.4.0, see the [new benchmarks and reproduction steps](RESULTS.md).
 
 Machine: 2 vCPU sandbox, Linux x86-64, release build, ffmpeg 7.1. Sizes in bytes.
 
@@ -19,9 +21,9 @@ Pixels / samples were verified identical after `unpack`; WAV files are restored 
 | pink_noise.wav | PCM 16-bit 48 kHz stereo pink noise | 960,078 | 386,919 | 387,335 | **356,064** | flac | 8.0% smaller | 0.0 |
 | sine.wav | PCM 16-bit 44.1 kHz stereo 440 Hz tone | 1,411,278 | 6,877 | 6,877 | **6,831** | bytes (guard) | 0.7% smaller | 0.2 |
 
-`sine.wav`: a pure synthetic tone compresses better as bytes (LZ finds the period) than as FLAC;
-the pack step compares every pixel/sample encoding with a fast Brotli pass of the original and keeps
-the original bytes when they win, so the media path is not worse than plain packing.
+For the synthetic sine wave, the byte compressor could exploit its exact period.
+The per-file estimate selected the original WAV. This estimate does not guarantee
+a smaller final archive for every input.
 
 ## Video: 123.mp4 (H.264 1080×1080, 18.2 s, 1074 decoded frames, AAC)
 
@@ -35,12 +37,12 @@ Quality is measured frame by frame against the decoded original (ffmpeg `psnr` /
 | Janus 0.3 `media video --codec h265 --crf 23` (balanced) | 15,490,747 | 71.5% | 41.89 | 0.9866 | 103 |
 | Janus 0.3 `media video --codec av1 --crf 38` + Opus 96k (small) | 12,374,948 | 77.2% | 41.48 | 0.9840 | 43 |
 
-PSNR above ~40 dB and SSIM above ~0.98 are generally considered visually transparent.
-Byte-level compression cannot shrink an H.264 stream meaningfully; pixel-level re-encoding does.
+These are lossy transcodes. The two metrics describe this particular clip and
+do not establish a general threshold for transparency.
 
 ## Mixed folder (`janus media batch --profile balanced`)
 
 7 files (2 PNG, 1 JPEG, 2 WAV, 1 H.264 MP4 4 s 720p, 1 TXT): 6.06 MB → 2.54 MB (58.1 % smaller) in 7.2 s.
 Video ran on its own lane while images and audio were encoded in parallel.
 
-Reproduce: `benchmarks/run_media.sh` (needs ffmpeg, the 0.2 release binary and `123.mp4`).
+The original test video is not distributed with Janus. The current benchmark uses generated inputs.

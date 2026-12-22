@@ -1,0 +1,235 @@
+{
+  "machine": {
+    "os": "Windows 11 10.0.26300",
+    "cpu": "AMD Ryzen 7 5700X 8-Core Processor",
+    "logical_cpus": 16,
+    "python": "3.14.6"
+  },
+  "threads_requested": 2,
+  "runs": 5,
+  "warmups": 1,
+  "ffmpeg": "ffmpeg version 8.1.2-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "input_bytes": 2170287,
+  "file_count": 48,
+  "results": {
+    "baseline-lossless": {
+      "version": "janus 0.3.0",
+      "bytes": 1618323,
+      "sizes": [
+        1618323,
+        1618323,
+        1618323,
+        1618323,
+        1618323
+      ],
+      "pack": {
+        "seconds": [
+          3.217463,
+          3.120005,
+          3.096864,
+          3.081124,
+          3.066753
+        ],
+        "median_s": 3.096864,
+        "min_s": 3.066753,
+        "max_s": 3.217463,
+        "mib_per_s": 0.668,
+        "max_peak_bytes": 274284544
+      },
+      "unpack": {
+        "seconds": [
+          0.158326,
+          0.144116,
+          0.143641,
+          0.147393,
+          0.142087
+        ],
+        "median_s": 0.144116,
+        "min_s": 0.142087,
+        "max_s": 0.158326,
+        "mib_per_s": 14.362,
+        "max_peak_bytes": 17215488
+      },
+      "codec_counts": {
+        "bytes": 36,
+        "webp": 11,
+        "flac": 1
+      }
+    },
+    "byte-exact": {
+      "version": "janus 0.4.0",
+      "bytes": 1711970,
+      "sizes": [
+        1711970,
+        1711970,
+        1711970,
+        1711970,
+        1711970
+      ],
+      "pack": {
+        "seconds": [
+          2.467904,
+          2.441234,
+          2.455159,
+          2.451803,
+          2.435623
+        ],
+        "median_s": 2.451803,
+        "min_s": 2.435623,
+        "max_s": 2.467904,
+        "mib_per_s": 0.844,
+        "max_peak_bytes": 62099456
+      },
+      "unpack": {
+        "seconds": [
+          0.053445,
+          0.052129,
+          0.052251,
+          0.052336,
+          0.054128
+        ],
+        "median_s": 0.052336,
+        "min_s": 0.052129,
+        "max_s": 0.054128,
+        "mib_per_s": 39.548,
+        "max_peak_bytes": 18014208
+      },
+      "codec_counts": {
+        "bytes": 48
+      }
+    },
+    "lossless": {
+      "version": "janus 0.4.0",
+      "bytes": 1618876,
+      "sizes": [
+        1618876,
+        1618876,
+        1618876,
+        1618876,
+        1618876
+      ],
+      "pack": {
+        "seconds": [
+          3.404365,
+          3.336325,
+          3.387349,
+          3.379821,
+          3.374918
+        ],
+        "median_s": 3.379821,
+        "min_s": 3.336325,
+        "max_s": 3.404365,
+        "mib_per_s": 0.612,
+        "max_peak_bytes": 73859072
+      },
+      "unpack": {
+        "seconds": [
+          0.075025,
+          0.076033,
+          0.077604,
+          0.077401,
+          0.07617
+        ],
+        "median_s": 0.07617,
+        "min_s": 0.075025,
+        "max_s": 0.077604,
+        "mib_per_s": 27.173,
+        "max_peak_bytes": 17281024
+      },
+      "codec_counts": {
+        "bytes": 36,
+        "webp": 11,
+        "flac": 1
+      }
+    },
+    "lossless-fast": {
+      "version": "janus 0.4.0",
+      "bytes": 1643372,
+      "sizes": [
+        1643372,
+        1643372,
+        1643372,
+        1643372,
+        1643372
+      ],
+      "pack": {
+        "seconds": [
+          0.126233,
+          0.12621,
+          0.125143,
+          0.126421,
+          0.127871
+        ],
+        "median_s": 0.126233,
+        "min_s": 0.125143,
+        "max_s": 0.127871,
+        "mib_per_s": 16.396,
+        "max_peak_bytes": 30928896
+      },
+      "unpack": {
+        "seconds": [
+          0.07622,
+          0.073886,
+          0.077264,
+          0.072822,
+          0.073142
+        ],
+        "median_s": 0.073886,
+        "min_s": 0.072822,
+        "max_s": 0.077264,
+        "mib_per_s": 28.013,
+        "max_peak_bytes": 17235968
+      },
+      "codec_counts": {
+        "bytes": 36,
+        "webp": 11,
+        "flac": 1
+      }
+    },
+    "lossless-trial": {
+      "version": "janus 0.4.0",
+      "bytes": 1618408,
+      "sizes": [
+        1618408,
+        1618408,
+        1618408,
+        1618408,
+        1618408
+      ],
+      "pack": {
+        "seconds": [
+          4.661202,
+          4.664517,
+          4.665435,
+          4.717752,
+          4.679424
+        ],
+        "median_s": 4.665435,
+        "min_s": 4.661202,
+        "max_s": 4.717752,
+        "mib_per_s": 0.444,
+        "max_peak_bytes": 74575872
+      },
+      "unpack": {
+        "seconds": [
+          0.075984,
+          0.07762,
+          0.076911,
+          0.09613,
+          0.077073
+        ],
+        "median_s": 0.077073,
+        "min_s": 0.075984,
+        "max_s": 0.09613,
+        "mib_per_s": 26.854,
+        "max_peak_bytes": 17285120
+      },
+      "codec_counts": {
+        "bytes": 36,
+        "webp": 11,
+        "flac": 1
+      }
+    }
+  },
+  "case": "external"
+}
